@@ -1,0 +1,156 @@
+//! hls-runtime 单元测试：绑定、令牌隔离、穿越防护、就绪条件、停机。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::session::check_ready_for_test;
+use crate::{default_session_root, first_complete_segment_in, HlsRuntime, HlsSession};
+
+/// 简易 HTTP GET 客户端（仅测试用）：返回 (status, content_type, body)。
+fn http_get(url: &str) -> (u16, String, Vec<u8>) {
+    let rest = url.strip_prefix("http://").expect("测试 URL 前缀");
+    let (hostport, path) = rest.split_once('/').expect("URL 含路径");
+    let mut stream = TcpStream::connect(hostport).expect("连接本机 HTTP");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("设置读超时");
+    write!(
+        stream,
+        "GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("写请求");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("读响应");
+    parse_response(&buf)
+}
+
+fn parse_response(raw: &[u8]) -> (u16, String, Vec<u8>) {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("响应头结束");
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("状态行");
+    let ct = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+        .map(|l| l.split_once(':').unwrap().1.trim().to_string())
+        .unwrap_or_default();
+    (status, ct, raw[header_end + 4..].to_vec())
+}
+
+#[test]
+fn binds_ephemeral_port_on_loopback() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    assert!(rt.addr().ip().is_loopback());
+    assert_ne!(rt.addr().port(), 0);
+}
+
+#[test]
+fn session_dirs_are_unique_with_unpredictable_tokens() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    let root = default_session_root();
+    let s1 = rt.open_session(&root).expect("会话1");
+    let s2 = rt.open_session(&root).expect("会话2");
+    assert_ne!(s1.token, s2.token);
+    assert!(s1.dir.exists() && s2.dir.exists());
+    assert!(s1.dir != s2.dir);
+    assert!(s1.playlist_url.contains(&s1.token));
+    assert!(s1.token.len() >= 16, "令牌应足够长（不可预测）");
+    rt.close_session(&s1);
+    rt.close_session(&s2);
+    assert!(!s1.dir.exists() && !s2.dir.exists(), "关闭后目录应删除");
+}
+
+#[test]
+fn serves_files_with_content_types() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    let root = default_session_root();
+    let s = rt.open_session(&root).expect("会话");
+    std::fs::write(
+        &s.playlist_path,
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg00001.ts\n",
+    )
+    .expect("写播放列表");
+    std::fs::write(s.dir.join("seg00001.ts"), b"\x47payload").expect("写分片");
+
+    let (st, ct, body) = http_get(&s.playlist_url);
+    assert_eq!(st, 200);
+    assert_eq!(ct, "application/vnd.apple.mpegurl");
+    assert!(body.starts_with(b"#EXTM3U"));
+
+    let seg_url = s.playlist_url.replace("index.m3u8", "seg00001.ts");
+    let (st, ct, body) = http_get(&seg_url);
+    assert_eq!(st, 200);
+    assert_eq!(ct, "video/mp2t");
+    assert_eq!(body, b"\x47payload");
+
+    rt.close_session(&s);
+}
+
+#[test]
+fn rejects_unknown_token_traversal_and_missing_files() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    let root = default_session_root();
+    let s = rt.open_session(&root).expect("会话");
+    std::fs::write(s.dir.join("a.ts"), b"x").expect("写文件");
+
+    // 未知令牌
+    let evil = s.playlist_url.replace(&s.token, "00000000000000000000000000000000");
+    assert_eq!(http_get(&evil).0, 404);
+    // 穿越尝试（编码后的 .. 会被 http.server 拒绝；这里验证明文 ..）
+    let traversal = format!("http://{}/{}/..%2f..%2fsecret.ts", rt.addr(), s.token);
+    assert_ne!(http_get(&traversal).0, 200);
+    // 令牌存在但文件缺失
+    let missing = s.playlist_url.replace("index.m3u8", "nope.ts");
+    assert_eq!(http_get(&missing).0, 404);
+    // 无令牌路径
+    let bare = format!("http://{}/index.m3u8", rt.addr());
+    assert_eq!(http_get(&bare).0, 404);
+
+    rt.close_session(&s);
+}
+
+#[test]
+fn readiness_requires_existing_nonempty_segment() {
+    let dir = std::env::temp_dir().join(format!("zapit-hls-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let seg = dir.join("seg00001.ts");
+
+    // 无播放列表
+    assert!(!check_ready_for_test(&dir));
+
+    // 播放列表引用缺失分片
+    std::fs::write(dir.join("index.m3u8"), "#EXTM3U\n#EXTINF:2,\nseg00001.ts\n").expect("写列表");
+    assert!(!check_ready_for_test(&dir));
+
+    // 空分片（hlssink2 写入中）
+    std::fs::write(&seg, b"").expect("写空分片");
+    assert!(!check_ready_for_test(&dir));
+
+    // 非空分片 → 就绪
+    std::fs::write(&seg, b"\x47data").expect("写分片");
+    assert!(check_ready_for_test(&dir));
+
+    let _ = first_complete_segment_in("#EXTM3U\n#EXTINF:2,\nseg00001.ts\n", Path::new(&dir))
+        .expect("应解析出分片");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shutdown_stops_thread_and_cleans_sessions() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    let s = rt.open_session(&default_session_root()).expect("会话");
+    assert!(s.dir.exists());
+    rt.shutdown();
+    assert!(!s.dir.exists(), "停机应清理活跃会话目录");
+    // 重复 shutdown 应幂等
+    rt.shutdown();
+}

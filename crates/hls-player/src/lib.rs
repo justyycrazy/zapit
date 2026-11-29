@@ -273,7 +273,8 @@ impl MpvPlayer {
 
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
             gl.viewport(0, 0, w, h);
-            // flip=false：FBO 内为标准 GL 朝向；blit quad 的 UV 已做对应映射。
+            // flip=false：mpv 以纹理朝向写入 FBO（v=0 = 画面顶部）；
+            // blit quad 的 UV 映射据此翻转（见 gl.rs QUAD_VERTS）。
             let render_res = rc.render::<c_void>(target.fbo.0.get() as i32, w, h, false);
 
             // 恢复调用方帧缓冲与视口，再把视频纹理画到屏幕矩形。

@@ -1,28 +1,22 @@
-//! 应用主界面：源配置、状态栏、视频区域。
+//! 应用主界面：源配置、状态机、视频区域（阶段 2 完整业务链）。
 //!
-//! 阶段 1 简化状态机（完整状态机在阶段 2/3 扩展）：
-//! Idle → Loading → Playing →（停止/出错）→ Idle/Error。
+//! 状态机（Coordinator 驱动，PLAN.md §8）：
+//! Idle → Connecting → WaitingForMedia → ProbingPayload → WaitingForHls
+//!   → Loading → Playing → Stopping → Idle/Error
 //!
-//! 线程模型（eframe 0.37）：
-//! - `App::logic`：每帧事件轮询（含窗口隐藏时）；
-//! - `App::ui`：构建 UI 与 PaintCallback；
-//! - MpvPlayer 在 UI 线程创建与使用（RenderContext !Send）；
-//! - mpv 回调（任意线程）只调 `egui::Context::request_repaint` 唤醒 UI；
+//! 线程模型：
+//! - 协调器/播放器在 UI 线程创建与使用（RenderContext !Send）；
+//! - media-core 生产事件经通道在 logic() 轮询；
+//! - mpv 回调（任意线程）只调 `egui::Context::request_repaint`；
 //! - GL 全部操作发生在 egui PaintCallback 内（eframe 保证该处 GL current）。
 
+
 use eframe::egui;
-use hls_player::{MpvPlayer, PlayerCommand, PlayerEvent};
+use hls_player::{MpvPlayer, PlayerCommand};
+use crate::playback::{Coordinator, Phase, SourceSpec};
 use std::ffi::c_void;
 use std::sync::Arc;
-
-/// 阶段 1 简化应用状态（完整状态机在阶段 2/3 扩展）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppPhase {
-    Idle,
-    Loading,
-    Playing,
-    Error,
-}
+use std::time::Instant;
 
 /// UI 线程专用裸指针包装：PaintCallback 闭包捕获用。
 ///
@@ -71,52 +65,64 @@ fn wgl_get_proc(_ctx: *mut c_void, name: &str) -> *mut c_void {
     unsafe { GetProcAddress(module, c_name.as_ptr()) }
 }
 
+/// 源类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Rtp,
+    DevHls,
+}
+
 pub struct ZapitApp {
-    /// 开发模式 HLS URL（阶段 1 专用；阶段 2 起由 SourceConfig 取代）。
+    source_kind: SourceKind,
+    /// RTP 源地址（rtp://host:port）
+    rtp_url: String,
+    /// 开发模式 HLS URL
     dev_hls_url: String,
-    phase: AppPhase,
-    status_line: String,
-    error_line: Option<String>,
-    /// 强制软件解码（验证回退路径用）。
     force_sw_dec: bool,
     player: Option<MpvPlayer>,
     player_cell: Option<UiThreadCell>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// 开发模式：ZAPIT_AUTOPLAY 指定的 HLS URL，首次 ui() 时自动加载（阶段 1 验证用）。
-    pending_autoplay: Option<String>,
-    /// 待加载 URL：等渲染上下文就绪（has_render_ctx）后才提交 loadfile。
-    /// vo=libmpv 要求 mpv_render_context_create 先于媒体加载，否则 vo 初始化失败。
-    pending_load: Option<String>,
-    /// 上次刷新媒体摘要的时刻（egui 时间，秒）。
-    last_media_info_at: f64,
+    coordinator: Coordinator,
+    /// 待执行的自动启动（ZAPIT_RTP / ZAPIT_AUTOPLAY；首次 logic 落地）
+    pending_autostart: Option<SourceSpec>,
 }
 
 impl ZapitApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        // 开发模式自动播放（仅 http://；阶段 1 垂直验证用，阶段 2 移除）
-        let pending_autoplay = std::env::var("ZAPIT_AUTOPLAY")
+        // 开发模式入口（阶段 2.4 自动化与渲染链验证用）
+        let auto_rtp = std::env::var("ZAPIT_RTP")
+            .ok()
+            .filter(|u| u.starts_with("rtp://"));
+        let auto_hls = std::env::var("ZAPIT_AUTOPLAY")
             .ok()
             .filter(|u| u.starts_with("http://"));
-        if pending_autoplay.is_some() {
-            tracing::info!("开发模式自动播放已启用 (URL 见环境变量，不记录到日志)");
-        }
-        // 开发模式强制软解（ZAPIT_FORCE_SW=1；验证软解回退路径）
         let force_sw_dec = std::env::var("ZAPIT_FORCE_SW").as_deref() == Ok("1");
-        if force_sw_dec {
-            tracing::info!("开发模式强制软件解码已启用");
+        if auto_rtp.is_some() {
+            tracing::info!("开发模式: 自动启动 RTP 业务链 (URL 见环境变量, 不入日志)");
         }
+        if auto_hls.is_some() {
+            tracing::info!("开发模式: 自动播放 HLS (URL 见环境变量, 不入日志)");
+        }
+        if force_sw_dec {
+            tracing::info!("开发模式: 强制软件解码");
+        }
+
+        let pending_autostart = if let Some(url) = &auto_rtp {
+            Some(SourceSpec::Rtp { url: url.clone() })
+        } else {
+            auto_hls.as_ref().map(|url| SourceSpec::DevHls { url: url.clone() })
+        };
+
         Self {
-            dev_hls_url: String::new(),
-            phase: AppPhase::Idle,
-            status_line: "空闲 (阶段 1 垂直验证壳)".to_string(),
-            error_line: None,
+            source_kind: SourceKind::Rtp,
+            rtp_url: auto_rtp.clone().unwrap_or_default(),
+            dev_hls_url: auto_hls.unwrap_or_default(),
             force_sw_dec,
             player: None,
             player_cell: None,
             waker: None,
-            pending_autoplay,
-            pending_load: None,
-            last_media_info_at: 0.0,
+            coordinator: Coordinator::new(),
+            pending_autostart,
         }
     }
 
@@ -138,156 +144,77 @@ impl ZapitApp {
         Ok(())
     }
 
-    fn stop_player(&mut self) {
-        if let Some(p) = &mut self.player {
-            if let Err(e) = p.submit(PlayerCommand::Stop) {
-                tracing::warn!("停止命令提交失败: {e}");
+    /// 执行启动（播放器已就绪）；失败写入协调器错误。
+    fn launch(&mut self, spec: SourceSpec, ctx: &egui::Context) {
+        let r = match &spec {
+            SourceSpec::Rtp { url } => {
+                self.coordinator.start_rtp(url.clone(), &mut self.player)
             }
-        }
-        self.phase = AppPhase::Idle;
-        self.error_line = None;
-        self.status_line = "已停止".into();
-    }
-
-    fn poll_player(&mut self) {
-        let Some(p) = &mut self.player else {
-            return;
+            SourceSpec::DevHls { url } => {
+                self.coordinator
+                    .start_dev_hls(url.clone(), &mut self.player)
+            }
         };
-        // 先取出事件与渲染错误，结束可变借用后再处理（处理中需只读访问 player）
-        let events: Vec<PlayerEvent> = p.poll_events();
-        let render_err = p.take_render_error();
-
-        for ev in events {
-            match ev {
-                PlayerEvent::Started => {
-                    self.phase = AppPhase::Playing;
-                    // 记录媒体信息（验证证据：编码与解码方式）
-                    if let Some(p) = self.player.as_ref() {
-                        let (video, audio, hwdec) = p.media_info();
-                        tracing::info!(
-                            "媒体就绪: video-codec={:?}, audio-codec={:?}, hwdec-current={:?}",
-                            video,
-                            audio,
-                            hwdec
-                        );
-                        self.status_line = format!(
-                            "播放中: {} / {} / 解码={}",
-                            video.as_deref().unwrap_or("?"),
-                            audio.as_deref().unwrap_or("?"),
-                            hwdec.as_deref().unwrap_or("?")
-                        );
-                    } else {
-                        self.status_line = "播放中".into();
-                    }
-                }
-                PlayerEvent::Ended => {
-                    if matches!(self.phase, AppPhase::Loading | AppPhase::Playing) {
-                        self.phase = AppPhase::Idle;
-                        self.status_line = "播放结束".into();
-                    }
-                }
-                PlayerEvent::Error(msg) => {
-                    self.phase = AppPhase::Error;
-                    self.error_line = Some(msg);
-                }
-                PlayerEvent::SoftwareDecodeFallback(v) => {
-                    self.status_line = format!("解码回退: 软件解码 (hwdec={v})");
-                    tracing::info!("硬件解码回退到软件解码 (hwdec-current={v})");
-                }
-            }
-        }
-        if let Some(err) = render_err {
-            self.phase = AppPhase::Error;
-            self.error_line = Some(err);
+        if let Err(e) = r {
+            self.coordinator.error = Some(format!("启动失败: {e}"));
         }
     }
 }
 
 impl eframe::App for ZapitApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_player();
-        // 渲染上下文就绪后才提交加载（vo=libmpv 约束：render context 必须先于 loadfile）
-        if let Some(url) = self.pending_load.take() {
-            let render_ready = self
-                .player
-                .as_ref()
-                .is_some_and(|p| p.has_render_ctx());
-            if render_ready {
-                match self
-                    .player
-                    .as_mut()
-                    .map(|p| p.submit(PlayerCommand::Load { url }))
-                {
-                    Some(Ok(())) => {
-                        self.phase = AppPhase::Loading;
-                        self.status_line = "加载中...".into();
-                    }
-                    Some(Err(e)) => {
-                        self.phase = AppPhase::Error;
-                        self.error_line = Some(format!("加载失败: {e} (URL 已省略)"));
-                    }
-                    None => tracing::error!("加载时播放器实例缺失 (逻辑不可达)"),
-                }
+        // 自动启动（首次 logic；ui() 首绘前渲染回调尚需挂载）
+        if let Some(spec) = self.pending_autostart.take() {
+            if let Err(e) = self.ensure_player(ctx) {
+                tracing::error!("自动启动播放器初始化失败: {e}");
             } else {
-                self.pending_load = Some(url); // 尚未就绪，下一帧重试
+                self.launch(spec, ctx);
             }
         }
-        // FileLoaded 时编码信息尚未就绪：播放中每秒刷新一次媒体摘要
-        if self.phase == AppPhase::Playing {
-            let now = ctx.input(|i| i.time);
-            if now - self.last_media_info_at >= 1.0 {
-                self.last_media_info_at = now;
-                if let Some(p) = self.player.as_ref() {
-                    let (video, audio, hwdec) = p.media_info();
-                    if video.is_some() {
-                        tracing::info!(
-                            "媒体信息: video-codec={:?}, audio-codec={:?}, hwdec-current={:?}",
-                            video,
-                            audio,
-                            hwdec
-                        );
-                        self.status_line = format!(
-                            "播放中: {} / {} / 解码={}",
-                            video.as_deref().unwrap_or("?"),
-                            audio.as_deref().unwrap_or("?"),
-                            hwdec.as_deref().unwrap_or("?")
-                        );
-                    }
-                }
-            }
-        }
+        self.coordinator
+            .poll(&mut self.player, Instant::now());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // 开发模式：自动播放仅创建播放器实例；实际加载在 logic() 中等渲染上下文就绪
-        if self.pending_autoplay.is_some() && self.player.is_none() {
-            let url = self.pending_autoplay.take();
-            if let Err(e) = self.ensure_player(ui.ctx()) {
-                self.phase = AppPhase::Error;
-                self.error_line = Some(format!("自动播放初始化失败: {e}"));
-            } else {
-                self.pending_load = url;
-            }
-        }
-
         // ---- 顶部控制条 ----
         egui::Panel::top("control_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("HLS URL (开发模式):");
+                egui::ComboBox::from_id_salt("source_kind")
+                    .selected_text(match self.source_kind {
+                        SourceKind::Rtp => "RTP",
+                        SourceKind::DevHls => "HLS (dev)",
+                    })
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.source_kind, SourceKind::Rtp, "RTP");
+                        ui.selectable_value(&mut self.source_kind, SourceKind::DevHls, "HLS (dev)");
+                    });
+
+                let (url, hint) = match self.source_kind {
+                    SourceKind::Rtp => (&mut self.rtp_url, "rtp://239.61.4.176:1025"),
+                    SourceKind::DevHls => (
+                        &mut self.dev_hls_url,
+                        "http://127.0.0.1:PORT/token/index.m3u8",
+                    ),
+                };
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.dev_hls_url)
-                        .hint_text("http://127.0.0.1:PORT/token/index.m3u8")
-                        .desired_width(420.0),
+                    egui::TextEdit::singleline(url)
+                        .hint_text(hint)
+                        .desired_width(360.0),
                 );
 
-                let can_start = matches!(self.phase, AppPhase::Idle | AppPhase::Error)
-                    && self.dev_hls_url.trim().starts_with("http://");
-                ui.add_enabled_ui(can_start, |ui| {
+                let idle = matches!(
+                    self.coordinator.phase,
+                    Phase::Idle | Phase::Error
+                );
+                let url_ok = match self.source_kind {
+                    SourceKind::Rtp => self.rtp_url.trim().starts_with("rtp://"),
+                    SourceKind::DevHls => self.dev_hls_url.trim().starts_with("http://"),
+                };
+                ui.add_enabled_ui(idle && url_ok, |ui| {
                     if ui.button("播放").clicked() {
                         match self.ensure_player(ui.ctx()) {
                             Ok(()) => {
-                                // 同步软解开关（属性设置，可立即提交）；
-                                // loadfile 延迟到 logic() 中渲染上下文就绪后提交
                                 if let Some(p) = &mut self.player {
                                     if let Err(e) =
                                         p.submit(PlayerCommand::HwDec(!self.force_sw_dec))
@@ -295,24 +222,28 @@ impl eframe::App for ZapitApp {
                                         tracing::warn!("同步解码开关失败: {e}");
                                     }
                                 }
-                                let url = self.dev_hls_url.trim().to_string();
-                                self.pending_load = Some(url);
-                                self.phase = AppPhase::Loading;
-                                self.error_line = None;
-                                self.status_line = "准备渲染上下文...".into();
+                                let spec = match self.source_kind {
+                                    SourceKind::Rtp => SourceSpec::Rtp {
+                                        url: self.rtp_url.trim().to_string(),
+                                    },
+                                    SourceKind::DevHls => SourceSpec::DevHls {
+                                        url: self.dev_hls_url.trim().to_string(),
+                                    },
+                                };
+                                self.launch(spec, ui.ctx());
                             }
                             Err(e) => {
-                                self.phase = AppPhase::Error;
-                                self.error_line = Some(format!("播放器初始化失败: {e}"));
+                                self.coordinator.error = Some(format!("播放器初始化失败: {e}"));
                             }
                         }
                     }
                 });
 
-                let can_stop = matches!(self.phase, AppPhase::Loading | AppPhase::Playing);
-                ui.add_enabled_ui(can_stop, |ui| {
+                let busy = self.coordinator.phase != Phase::Idle
+                    && self.coordinator.phase != Phase::Error;
+                ui.add_enabled_ui(busy, |ui| {
                     if ui.button("停止").clicked() {
-                        self.stop_player();
+                        self.coordinator.user_stop(&mut self.player);
                     }
                 });
 
@@ -330,38 +261,33 @@ impl eframe::App for ZapitApp {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.separator();
             ui.horizontal(|ui| {
-                let phase_text = match self.phase {
-                    AppPhase::Idle => "Idle",
-                    AppPhase::Loading => "Loading",
-                    AppPhase::Playing => "Playing",
-                    AppPhase::Error => "Error",
-                };
-                ui.label(format!("状态: {phase_text}"));
+                ui.label(format!("状态: {:?}", self.coordinator.phase));
                 ui.separator();
-                if let Some(err) = &self.error_line {
+                if let Some(err) = &self.coordinator.error {
                     ui.colored_label(egui::Color32::from_rgb(0xE5, 0x6C, 0x60), err);
                 } else {
-                    ui.label(&self.status_line);
+                    ui.label(&self.coordinator.status);
                 }
             });
         });
 
-        // ---- 中央视频区（面板之后的剩余空间）----
+        // ---- 中央视频区 ----
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
 
-        let active = matches!(self.phase, AppPhase::Loading | AppPhase::Playing);
+        let active = matches!(
+            self.coordinator.phase,
+            Phase::Loading | Phase::Playing
+        );
         if let (Some(cell), Some(waker)) = (self.player_cell, self.waker.clone()) {
             let cb = egui_glow::CallbackFn::new(move |info, painter| {
-                // 整体捕获 UiThreadCell：若直接用 cell.0，精确字段捕获会绕过
-                // Send/Sync 包装，把裸指针本身捕获进闭包（编译报 !Send）。
+                // 整体捕获 UiThreadCell：避免精确字段捕获裸指针（编译报 !Send）
                 let cell = cell;
-                // SAFETY：见 UiThreadCell 文档（eframe glow 回调在 UI 线程执行）。
+                // SAFETY：见 UiThreadCell 文档（eframe glow 回调在 UI 线程执行）
                 let player = unsafe { &mut *(cell.0) };
                 let gl: &glow::Context = painter.gl();
-                // 所有阶段都挂载回调：保证渲染上下文在首次绘制时即创建，
-                // 先于 loadfile（vo=libmpv 的硬性要求）。
+                // 所有阶段都挂载回调：保证渲染上下文先于 loadfile（vo=libmpv 约束）
                 if !player.has_render_ctx() {
                     let glp = gl as *const glow::Context as *mut c_void;
                     if let Err(e) = player.init_gl(wgl_get_proc, glp, waker.clone()) {
@@ -370,7 +296,6 @@ impl eframe::App for ZapitApp {
                     }
                 }
                 if active {
-                    // 回调 rect 即视频区域；from_bottom_px 直接是 GL 视口 y。
                     let vp = info.viewport_in_pixels();
                     let screen = info.screen_size_px;
                     if let Err(e) = player.draw_video(
@@ -394,14 +319,24 @@ impl eframe::App for ZapitApp {
         }
 
         if !active {
+            let text = if self.coordinator.phase == Phase::Error {
+                "播放错误"
+            } else if matches!(
+                self.coordinator.phase,
+                Phase::Connecting
+                    | Phase::WaitingForMedia
+                    | Phase::ProbingPayload
+                    | Phase::WaitingForHls
+                    | Phase::Stopping
+            ) {
+                "处理中…"
+            } else {
+                "无信号"
+            };
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                if matches!(self.phase, AppPhase::Error) {
-                    "播放错误"
-                } else {
-                    "无信号"
-                },
+                text,
                 egui::TextStyle::Heading.resolve(ui.style()),
                 egui::Color32::from_gray(120),
             );
@@ -409,10 +344,11 @@ impl eframe::App for ZapitApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        // 释放顺序：GL 对象 → 渲染上下文 → mpv（见 MpvPlayer::dispose）。
+        // 释放顺序（PLAN.md §12）：播放器停止与 GL/mpv 释放 → 生产收敛 → 会话/HTTP
         if let Some(p) = &mut self.player {
-            p.dispose(gl);
+            let _ = p.submit(PlayerCommand::Stop);
         }
+        self.coordinator.shutdown(&mut self.player);
         self.player = None;
         self.player_cell = None;
     }

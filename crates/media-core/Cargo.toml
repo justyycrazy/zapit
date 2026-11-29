@@ -6,11 +6,13 @@ license.workspace = true
 description = "RTP/RTSP 源接入、负载探测与 GStreamer 标准化 HLS 生产核心"
 
 [dependencies]
+# GStreamer Rust 绑定（0.25.x，配合本机 GStreamer 1.28 MSVC 运行时；ABI 稳定）
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+crossbeam-channel.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-# 阶段 2 引入（需本机 GStreamer 1.26 MSVC）：
-# gstreamer = "0.25"
-# gstreamer-app = "0.25"
-# gstreamer-video = "0.25"
-# gstreamer-audio = "0.25"
+[dev-dependencies]
+# 集成测试的日志初始化
+tracing-subscriber.workspace = true

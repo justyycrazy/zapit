@@ -1,14 +1,28 @@
 //! zapit Windows 应用入口。
 //!
-//! 阶段 1：libmpv + egui glow 垂直验证壳。
-//! 开发模式允许直接输入已知 HLS URL（绕过 media-core，仍只经 hls-player 播放），
-//! 该入口在阶段 4 收口前保留，仅用于渲染链验证。
+//! 阶段 2 完整业务链：RTP/RTSP 源 → media-core 标准化 HLS →
+//! hls-runtime 本机 HTTP → libmpv（只接收 HLS URL）→ OpenGL/egui 合成。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod playback;
 
 fn main() -> eframe::Result<()> {
+    // 开发运行时：build.rs 已把 GStreamer 插件复制到 exe 旁 gstreamer-plugins/。
+    // 双击启动时无系统 PATH，需在 GStreamer 初始化前设置插件搜索路径。
+    // SAFETY：进程启动早期、未创建任何线程前调用；单次设置不覆盖已有值时安全。
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let plugins = dir.join("gstreamer-plugins");
+            if plugins.is_dir() && std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
+                unsafe {
+                    std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &plugins);
+                }
+            }
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
