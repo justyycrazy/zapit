@@ -11,16 +11,22 @@
 //! 仅经 channel 转交线程处理；Stop 经 AtomicBool 生效，管线拆除带超时。
 
 pub mod rtp;
+pub mod rtsp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::ProductionError;
 use crate::config::SourceConfig;
 use crate::descriptor::SourceDescriptor;
+
+/// 观察停止标志（生产线程循环轮询）。
+pub(crate) fn stop_requested(stop: &Arc<AtomicBool>) -> bool {
+    stop.load(Ordering::Acquire)
+}
 
 /// HLS 输出目标（由 hls-runtime 会话提供，路径属会话目录）。
 #[derive(Debug, Clone)]
@@ -35,7 +41,9 @@ pub struct HlsTarget {
 pub enum ProductionEvent {
     /// 正在建立源连接（组播加入 / RTSP 会话）。
     Connecting,
-    /// 已连接，等待首个 RTP 数据。
+    /// RTSP 专用：DESCRIBE/SETUP/PLAY 协商中（RTP 路径跳过）。
+    Negotiating,
+    /// 已连接/PLAY 已发，等待实际 RTP 数据。
     WaitingForMedia,
     /// 收到首个数据包。
     FirstData,
@@ -129,7 +137,19 @@ fn run_production(
     evt_tx: &Sender<ProductionEvent>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), ProductionError> {
-    let SourceConfig::Rtp(rtp_cfg) = cfg;
+    match cfg {
+        SourceConfig::Rtp(rtp_cfg) => run_rtp_production(rtp_cfg, hls, evt_tx, stop),
+        SourceConfig::Rtsp(rtsp_cfg) => run_rtsp_production(rtsp_cfg, hls, evt_tx, stop),
+    }
+}
+
+/// RTP 组播/单播生产：连接 → 探测 → 标准化管线。
+fn run_rtp_production(
+    rtp_cfg: crate::config::RtpSourceConfig,
+    hls: HlsTarget,
+    evt_tx: &Sender<ProductionEvent>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ProductionError> {
     let _ = evt_tx.send(ProductionEvent::Connecting);
 
     let mut conn = rtp::RtpConnector::open(&rtp_cfg, Arc::clone(stop))?;
@@ -142,7 +162,11 @@ fn run_production(
     let descriptor = SourceDescriptor::h264_mp2_ts();
     let _plan = crate::plan_for(&descriptor)?;
 
-    let mut pipe = crate::pipeline::NormalizedPipeline::build(&hls, &descriptor)?;
+    let pipe = crate::pipeline::NormalizedPipeline::build(
+        &hls,
+        &descriptor,
+        &crate::pipeline::PipelineSource::RtpAppSrc,
+    )?;
     // 动态 pad 未链接前管线停在 PAUSED 等 preroll：先请求 PLAYING，
     // 推流使 pad 链接、数据流动后再确认 is_playing()。
     pipe.prepare()?;
@@ -188,3 +212,87 @@ fn run_production(
     pipe.shutdown();
     stream_result
 }
+
+/// RTSP 单播生产：rtspsrc 会话 → tsdemux → 标准化（与 RTP 共同尾部）。
+///
+/// 事件映射（PLAN.md §8）：Connecting → Negotiating（DESCRIBE/SETUP/PLAY）
+/// → WaitingForMedia（PLAY 已发，等待 RTP）→ DescriptorReady → Running。
+/// PLAY 成功不视为媒体就绪：无数据经 rtspsrc timeout 与本地兜底双保险。
+fn run_rtsp_production(
+    rtsp_cfg: crate::config::RtspSourceConfig,
+    hls: HlsTarget,
+    evt_tx: &Sender<ProductionEvent>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ProductionError> {
+    let _ = evt_tx.send(ProductionEvent::Connecting);
+    tracing::info!("RTSP 连接: {}", rtsp_cfg.display());
+
+    let descriptor = SourceDescriptor::h264_mp2_ts();
+    let _plan = crate::plan_for(&descriptor)?;
+
+    let pipe = crate::pipeline::NormalizedPipeline::build(
+        &hls,
+        &descriptor,
+        &crate::pipeline::PipelineSource::Rtsp(rtsp_cfg.clone()),
+    )?;
+    let _ = evt_tx.send(ProductionEvent::Negotiating);
+    pipe.prepare()?;
+    // PLAY 已发出：等待实际 RTP 数据（显式区分于协商阶段）
+    let _ = evt_tx.send(ProductionEvent::WaitingForMedia);
+
+    let media_timeout = rtsp_cfg.media_timeout;
+    let mut pads_started: Option<std::time::Instant> = None;
+    let mut descriptor_sent = false;
+    let mut running_sent = false;
+    let mut playing_deadline: Option<std::time::Instant> = None;
+
+    let poll_result = (|| -> Result<(), ProductionError> {
+        loop {
+            if crate::source::stop_requested(stop) {
+                return Ok(());
+            }
+            let complete = pipe.poll_link_state()?;
+            if complete && !descriptor_sent {
+                descriptor_sent = true;
+                let _ = evt_tx.send(ProductionEvent::DescriptorReady(descriptor.clone()));
+                playing_deadline =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+            }
+            if !descriptor_sent {
+                // 无媒体兜底：pad 未出现（first_pad_seen=false）→ PLAY 无 RTP；
+                // pad 出现但不齐（部分流）→ 缺少必要流信息
+                let started = pads_started.get_or_insert(std::time::Instant::now());
+                if crate::pipeline::NormalizedPipeline::pads_deadline_reached(*started) {
+                    return if pipe.first_pad_seen() {
+                        Err(ProductionError::MissingStreams)
+                    } else {
+                        Err(ProductionError::PlayNoMedia(media_timeout.as_secs().max(15)))
+                    };
+                }
+            } else if !running_sent {
+                if pipe.is_playing() {
+                    running_sent = true;
+                    let _ = evt_tx.send(ProductionEvent::Running);
+                } else if let Some(dl) = playing_deadline {
+                    if std::time::Instant::now() > dl {
+                        return Err(ProductionError::PipelineRuntime(
+                            "pad 链接后等待 PLAYING 超时 (10s)".into(),
+                        ));
+                    }
+                }
+            }
+            // 总线错误 → RTSP 语义分类（按流是否已建立区分超时含义）
+            pipe.poll_bus().map_err(|e| {
+                let text = e.to_string();
+                crate::source::rtsp::classify_rtsp_error(&text, descriptor_sent)
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    })();
+
+    // 拆除管线（rtspsrc 经 set_state(NULL) 发送 TEARDOWN）
+    pipe.shutdown();
+    // 出站错误统一脱敏（rtspsrc 调试文本可能含完整 location）
+    poll_result.map_err(ProductionError::redacted)
+}
+

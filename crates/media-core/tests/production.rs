@@ -128,6 +128,7 @@ fn rtp_mpegts_to_hls_full_chain() {
             eprintln!("[事件] {ev:?}");
             match ev {
                 ProductionEvent::Connecting
+                | ProductionEvent::Negotiating
                 | ProductionEvent::WaitingForMedia
                 | ProductionEvent::FirstData
                 | ProductionEvent::ProbingPayload => {}

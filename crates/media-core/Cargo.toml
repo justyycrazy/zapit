@@ -9,10 +9,12 @@ description = "RTP/RTSP 源接入、负载探测与 GStreamer 标准化 HLS 生�
 # GStreamer Rust 绑定（0.25.x，配合本机 GStreamer 1.28 MSVC 运行时；ABI 稳定）
 gstreamer = "0.25"
 gstreamer-app = "0.25"
+gstreamer-rtsp = "0.25"
 crossbeam-channel.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# 集成测试的日志初始化
+# 集成测试的日志初始化与本地 RTSP 模拟服务
 tracing-subscriber.workspace = true
+gstreamer-rtsp-server = "0.25"

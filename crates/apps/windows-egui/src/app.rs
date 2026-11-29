@@ -14,9 +14,10 @@
 use eframe::egui;
 use hls_player::{MpvPlayer, PlayerCommand};
 use crate::playback::{Coordinator, Phase, SourceSpec};
+use media_core::config::TransportMode;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// UI 线程专用裸指针包装：PaintCallback 闭包捕获用。
 ///
@@ -69,6 +70,7 @@ fn wgl_get_proc(_ctx: *mut c_void, name: &str) -> *mut c_void {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     Rtp,
+    Rtsp,
     DevHls,
 }
 
@@ -76,6 +78,10 @@ pub struct ZapitApp {
     source_kind: SourceKind,
     /// RTP 源地址（rtp://host:port）
     rtp_url: String,
+    /// RTSP 源地址（rtsp://…，可含敏感授权参数）
+    rtsp_url: String,
+    /// RTSP Transport 选择（Auto/Tcp/Udp）
+    rtsp_transport: TransportMode,
     /// 开发模式 HLS URL
     dev_hls_url: String,
     force_sw_dec: bool,
@@ -83,22 +89,33 @@ pub struct ZapitApp {
     player_cell: Option<UiThreadCell>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     coordinator: Coordinator,
-    /// 待执行的自动启动（ZAPIT_RTP / ZAPIT_AUTOPLAY；首次 logic 落地）
+    /// 待执行的自动启动（ZAPIT_RTP / ZAPIT_RTSP / ZAPIT_AUTOPLAY；首次 logic 落地）
     pending_autostart: Option<SourceSpec>,
 }
 
 impl ZapitApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        // 开发模式入口（阶段 2.4 自动化与渲染链验证用）
+        // 开发模式入口（阶段 2/3 自动化与链路验证用）
         let auto_rtp = std::env::var("ZAPIT_RTP")
             .ok()
             .filter(|u| u.starts_with("rtp://"));
+        let auto_rtsp = std::env::var("ZAPIT_RTSP")
+            .ok()
+            .filter(|u| u.starts_with("rtsp://"));
         let auto_hls = std::env::var("ZAPIT_AUTOPLAY")
             .ok()
             .filter(|u| u.starts_with("http://"));
+        let rtsp_transport = match std::env::var("ZAPIT_RTSP_TRANSPORT").as_deref() {
+            Ok("tcp") | Ok("Tcp") | Ok("TCP") => TransportMode::Tcp,
+            Ok("udp") | Ok("Udp") | Ok("UDP") => TransportMode::Udp,
+            _ => TransportMode::Auto,
+        };
         let force_sw_dec = std::env::var("ZAPIT_FORCE_SW").as_deref() == Ok("1");
         if auto_rtp.is_some() {
             tracing::info!("开发模式: 自动启动 RTP 业务链 (URL 见环境变量, 不入日志)");
+        }
+        if auto_rtsp.is_some() {
+            tracing::info!("开发模式: 自动启动 RTSP 业务链 (URL 见环境变量, 不入日志)");
         }
         if auto_hls.is_some() {
             tracing::info!("开发模式: 自动播放 HLS (URL 见环境变量, 不入日志)");
@@ -109,13 +126,22 @@ impl ZapitApp {
 
         let pending_autostart = if let Some(url) = &auto_rtp {
             Some(SourceSpec::Rtp { url: url.clone() })
+        } else if let Some(url) = &auto_rtsp {
+            Some(SourceSpec::Rtsp {
+                url: url.clone(),
+                transport: rtsp_transport,
+            })
         } else {
-            auto_hls.as_ref().map(|url| SourceSpec::DevHls { url: url.clone() })
+            auto_hls
+                .as_ref()
+                .map(|url| SourceSpec::DevHls { url: url.clone() })
         };
 
         Self {
             source_kind: SourceKind::Rtp,
             rtp_url: auto_rtp.clone().unwrap_or_default(),
+            rtsp_url: auto_rtsp.clone().unwrap_or_default(),
+            rtsp_transport,
             dev_hls_url: auto_hls.unwrap_or_default(),
             force_sw_dec,
             player: None,
@@ -145,11 +171,16 @@ impl ZapitApp {
     }
 
     /// 执行启动（播放器已就绪）；失败写入协调器错误。
-    fn launch(&mut self, spec: SourceSpec, ctx: &egui::Context) {
+    fn launch(&mut self, spec: SourceSpec, _ctx: &egui::Context) {
         let r = match &spec {
             SourceSpec::Rtp { url } => {
                 self.coordinator.start_rtp(url.clone(), &mut self.player)
             }
+            SourceSpec::Rtsp { url, transport } => self.coordinator.start_rtsp(
+                url.clone(),
+                *transport,
+                &mut self.player,
+            ),
             SourceSpec::DevHls { url } => {
                 self.coordinator
                     .start_dev_hls(url.clone(), &mut self.player)
@@ -173,6 +204,15 @@ impl eframe::App for ZapitApp {
         }
         self.coordinator
             .poll(&mut self.player, Instant::now());
+        // 活动阶段需周期性驱动状态机：egui 无事件时不重绘、logic() 不被调用，
+        // 没有周期重绘会让协调器停在中间状态（如 HLS 就绪检测永不推进）。
+        // Playing 由 mpv 渲染回调唤醒，无需此处请求。
+        if !matches!(
+            self.coordinator.phase,
+            Phase::Idle | Phase::Error | Phase::Playing
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -182,16 +222,19 @@ impl eframe::App for ZapitApp {
                 egui::ComboBox::from_id_salt("source_kind")
                     .selected_text(match self.source_kind {
                         SourceKind::Rtp => "RTP",
+                        SourceKind::Rtsp => "RTSP",
                         SourceKind::DevHls => "HLS (dev)",
                     })
                     .width(90.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.source_kind, SourceKind::Rtp, "RTP");
+                        ui.selectable_value(&mut self.source_kind, SourceKind::Rtsp, "RTSP");
                         ui.selectable_value(&mut self.source_kind, SourceKind::DevHls, "HLS (dev)");
                     });
 
                 let (url, hint) = match self.source_kind {
                     SourceKind::Rtp => (&mut self.rtp_url, "rtp://239.61.4.176:1025"),
+                    SourceKind::Rtsp => (&mut self.rtsp_url, "rtsp://host:554/path"),
                     SourceKind::DevHls => (
                         &mut self.dev_hls_url,
                         "http://127.0.0.1:PORT/token/index.m3u8",
@@ -203,12 +246,41 @@ impl eframe::App for ZapitApp {
                         .desired_width(360.0),
                 );
 
+                // RTSP Transport 选择（仅 RTSP 模式显示）
+                if self.source_kind == SourceKind::Rtsp {
+                    egui::ComboBox::from_id_salt("rtsp_transport")
+                        .selected_text(match self.rtsp_transport {
+                            TransportMode::Auto => "Transport: Auto",
+                            TransportMode::Tcp => "Transport: TCP",
+                            TransportMode::Udp => "Transport: UDP",
+                        })
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.rtsp_transport,
+                                TransportMode::Auto,
+                                "Auto",
+                            );
+                            ui.selectable_value(
+                                &mut self.rtsp_transport,
+                                TransportMode::Tcp,
+                                "TCP",
+                            );
+                            ui.selectable_value(
+                                &mut self.rtsp_transport,
+                                TransportMode::Udp,
+                                "UDP",
+                            );
+                        });
+                }
+
                 let idle = matches!(
                     self.coordinator.phase,
                     Phase::Idle | Phase::Error
                 );
                 let url_ok = match self.source_kind {
                     SourceKind::Rtp => self.rtp_url.trim().starts_with("rtp://"),
+                    SourceKind::Rtsp => self.rtsp_url.trim().starts_with("rtsp://"),
                     SourceKind::DevHls => self.dev_hls_url.trim().starts_with("http://"),
                 };
                 ui.add_enabled_ui(idle && url_ok, |ui| {
@@ -225,6 +297,10 @@ impl eframe::App for ZapitApp {
                                 let spec = match self.source_kind {
                                     SourceKind::Rtp => SourceSpec::Rtp {
                                         url: self.rtp_url.trim().to_string(),
+                                    },
+                                    SourceKind::Rtsp => SourceSpec::Rtsp {
+                                        url: self.rtsp_url.trim().to_string(),
+                                        transport: self.rtsp_transport,
                                     },
                                     SourceKind::DevHls => SourceSpec::DevHls {
                                         url: self.dev_hls_url.trim().to_string(),
@@ -321,9 +397,12 @@ impl eframe::App for ZapitApp {
         if !active {
             let text = if self.coordinator.phase == Phase::Error {
                 "播放错误"
+            } else if self.coordinator.phase == Phase::Reconnecting {
+                "重连中…"
             } else if matches!(
                 self.coordinator.phase,
                 Phase::Connecting
+                    | Phase::Negotiating
                     | Phase::WaitingForMedia
                     | Phase::ProbingPayload
                     | Phase::WaitingForHls

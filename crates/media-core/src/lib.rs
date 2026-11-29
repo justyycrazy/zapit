@@ -20,6 +20,7 @@ pub mod error;
 pub mod pipeline;
 pub mod probe;
 pub mod source;
+pub mod util;
 
 pub use config::{PayloadMode, RtpSourceConfig, SourceConfig};
 pub use descriptor::{
@@ -30,5 +31,43 @@ pub use source::{start_production, HlsTarget, ProductionEvent, ProductionHandle}
 
 /// 初始化 GStreamer（幂等；进程内使用，不依赖任何外部进程）。
 pub fn ensure_gstreamer() -> Result<(), ProductionError> {
+    ensure_plugin_path();
     gstreamer::init().map_err(|e| ProductionError::PipelineBuild(format!("GStreamer 初始化失败: {e}")))
+}
+
+/// 未显式配置插件路径时，探测常见位置并设置 GST_PLUGIN_SYSTEM_PATH。
+///
+/// 背景：当进程从 target 目录加载了本地副本的 libgstreamer（构建期把
+/// 运行时 DLL 复制到 exe 旁），GStreamer 按 DLL 位置推导的插件目录会失效；
+/// 显式指向插件目录（exe 旁 gstreamer-plugins/，或 GStreamer 安装根）修复之。
+fn ensure_plugin_path() {
+    if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_some() {
+        return;
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("gstreamer-plugins"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("gstreamer-plugins"));
+            }
+        }
+    }
+    if let Ok(pc) = std::env::var("PKG_CONFIG_PATH") {
+        // PKG_CONFIG_PATH = <安装根>\lib\pkgconfig → <安装根>\lib\gstreamer-1.0
+        let p = std::path::PathBuf::from(pc);
+        if let Some(root) = p.parent().and_then(|l| l.parent()) {
+            candidates.push(root.join("lib").join("gstreamer-1.0"));
+        }
+    }
+    for c in candidates {
+        if c.is_dir() {
+            // SAFETY：进程内一次性环境设置，发生在 GStreamer 初始化与
+            // 生产线程创建之前；进程范围内单次写入。
+            unsafe {
+                std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &c);
+            }
+            return;
+        }
+    }
 }
