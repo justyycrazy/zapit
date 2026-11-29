@@ -1,0 +1,15 @@
+[package]
+name = "hls-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "libmpv HLS 播放器与 OpenGL Render API 渲染集成（只消费 HLS URL）"
+
+[dependencies]
+libmpv2 = "7.0.1"
+# 与 libmpv2 7.0.1 的 sys 依赖严格对应（EndFileReason 常量等 FFI 细节）
+libmpv2-sys = "4.0.1"
+# 必须与 egui_glow 0.37 的 glow 版本一致（0.17.0），否则类型不匹配
+glow = "0.17"
+thiserror.workspace = true
+tracing.workspace = true

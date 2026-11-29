@@ -1,0 +1,16 @@
+# Rust
+/target
+**/*.rs.bk
+
+# 本机构建环境变量（含机器特定绝对路径，不入库）
+/.cargo/config.toml
+
+# 本地测试产物（fixture 由脚本生成，不入库）
+/test-output/
+/fixtures/
+
+# 第三方二进制归档不入库
+*.7z
+
+# 日志
+*.log

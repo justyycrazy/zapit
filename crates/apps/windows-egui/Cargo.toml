@@ -1,0 +1,31 @@
+[package]
+name = "windows-egui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "zapit Windows 原生 GUI（eframe/egui glow）"
+
+[[bin]]
+name = "zapit"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "accesskit",
+    "persistence",
+    # 中文界面需要系统字体回退（默认字体集不含 CJK 字形）
+    "system_fonts",
+    # 剪贴板集成（URL 输入框的复制粘贴）
+    "clipboard",
+] }
+egui = "0.37"
+egui_glow = "0.37"
+# 必须与 egui_glow 0.37 的 glow 版本一致（Cargo.lock 中为 0.17.0），
+# 否则 PaintCallback 内的 &glow::Context 类型不匹配。
+glow = "0.17"
+hls-player = { path = "../../hls-player" }
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

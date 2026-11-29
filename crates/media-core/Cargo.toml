@@ -1,0 +1,16 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RTP/RTSP 源接入、负载探测与 GStreamer 标准化 HLS 生产核心"
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+# 阶段 2 引入（需本机 GStreamer 1.26 MSVC）：
+# gstreamer = "0.25"
+# gstreamer-app = "0.25"
+# gstreamer-video = "0.25"
+# gstreamer-audio = "0.25"

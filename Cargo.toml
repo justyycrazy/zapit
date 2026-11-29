@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/media-core",
+    "crates/hls-runtime",
+    "crates/hls-player",
+    "crates/apps/windows-egui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# crossbeam-channel = "0.5"（阶段 2 引入跨线程命令/事件通道时启用）
+
+# media-core / hls-runtime 后续阶段引入：
+# gstreamer = "0.25"（需本机安装 GStreamer 1.26 MSVC runtime+devel）
+# tiny_http = "0.12"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
