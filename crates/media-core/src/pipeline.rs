@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use gstreamer::prelude::*;
 use gstreamer as gst;
+use gstreamer_rtsp::glib;
 use gstreamer_app as gst_app;
 
 use crate::config::{RtspSourceConfig, TransportMode};
@@ -129,6 +130,29 @@ impl NormalizedPipeline {
                 // 会话 keepalive 默认开启（do-rtsp-keepalive=true）
                 demux = make_element("tsdemux")?;
                 pipeline.add_many([&rtsp, &demux])?;
+
+                // token 型服务的 SETUP URL 兼容：SDP 相对 control（trackID=N）
+                // 与带 query 的 location 拼接时，rtspsrc 会丢失 /最后路径段 与
+                // 整个 query（实测：/live/test?token=x → SETUP 变 /live/trackID=0
+                // → 401）。经 before-send 信号在发送前重写请求 URI：
+                // 原始 abspath + "/" + control 段 + "?" + 原 query。
+                // （VLC/live555 对带 query 的 URL 有等价的兼容处理。）
+                if let Some(parts) = crate::util::split_rtsp_url_parts(&cfg.url) {
+                    if !parts.query.is_empty() {
+                        let parts = Arc::new(parts);
+                        rtsp.connect_closure(
+                            "before-send",
+                            false,
+                            gstreamer_rtsp::glib::closure!(
+                                move |_src: &gst::Element,
+                                      msg: &gstreamer_rtsp::rtsp_message::RTSPMessage|
+                                      -> bool {
+                                    rewrite_request_uri(&parts, msg)
+                                }
+                            ),
+                        );
+                    }
+                }
 
                 // 兜底 fakesink：rtspsrc 不支持/忽略的 pad 也必须被链接，
                 // 否则 rtspsrc 推数据到未链接 pad 会以 NOT_LINKED 总线错误
@@ -484,6 +508,88 @@ fn make_element(name: &str) -> Result<gst::Element, ProductionError> {
     gst::ElementFactory::make(name)
         .build()
         .map_err(|e| ProductionError::PipelineBuild(format!("创建元素 {name} 失败: {e}")))
+}
+
+/// before-send 回调：请求 URI 缺 query 时重写为
+/// `原始 abspath + "/" + control 段 + "?" + 原 query`。
+///
+/// # SAFETY（unsafe 边界：GstRTSPMessage 内部字段的受控改写）
+/// - `GstRTSPMessage.type_data` 是 union，仅当 `type_ == MSG_REQUEST` 时
+///   读 `request.uri`；uri 由消息持有（g_malloc 分配）；
+/// - 替换串用 g_malloc 分配（与 glib 释放器匹配），旧串 g_free 释放；
+/// - 重写仅在 `msg` 无 query 且原始 location 有 query 时发生；
+///   其他请求（DESCRIBE/PLAY/keepalive 均带 query）原样放行。
+fn rewrite_request_uri(
+    parts: &crate::util::RtspUrlParts,
+    msg: &gstreamer_rtsp::rtsp_message::RTSPMessage,
+) -> bool {
+    use gstreamer_rtsp::ffi;
+    use gstreamer_rtsp::glib::translate::ToGlibPtr;
+
+    let raw: *mut ffi::GstRTSPMessage = msg.to_glib_none().0;
+    // SAFETY：raw 指向消息内部结构，仅读 type_ 与请求分支的 uri 字段
+    let (msg_type, uri_ptr) = unsafe { ((*raw).type_, (*raw).type_data.request.uri) };
+    // 仅处理请求消息（响应/数据消息直接放行）
+    if msg_type != ffi::GST_RTSP_MESSAGE_REQUEST {
+        return true;
+    }
+    if uri_ptr.is_null() {
+        return true;
+    }
+    let uri_str = unsafe { std::ffi::CStr::from_ptr(uri_ptr).to_string_lossy() };
+    if uri_str.contains('?') {
+        return true; // 已带 query（DESCRIBE/PLAY/keepalive）——放行
+    }
+    tracing::debug!("RTSP 请求缺 query，重写 URI: {}", uri_str);
+
+    // 从消息 URI 提取 control 段（去掉原目录前缀后的剩余路径）
+    let hostport = uri_str
+        .strip_prefix("rtsp://")
+        .unwrap_or(&uri_str)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let msg_path = format!(
+        "/{}",
+        uri_str
+            .strip_prefix("rtsp://")
+            .unwrap_or(&uri_str)
+            .strip_prefix(&hostport)
+            .unwrap_or("")
+            .trim_start_matches('/')
+    );
+    let suffix = msg_path
+        .strip_prefix(&parts.dir)
+        .unwrap_or_else(|| msg_path.rsplit('/').next().unwrap_or(""));
+
+    // 重组：原始 abspath + "/" + suffix + "?" + query
+    let new_path = if suffix.is_empty() {
+        parts.abspath.clone()
+    } else {
+        format!("{}/{suffix}", parts.abspath)
+    };
+    let new_uri = if parts.query.is_empty() {
+        format!("rtsp://{hostport}{new_path}")
+    } else {
+        format!("rtsp://{hostport}{new_path}?{}", parts.query)
+    };
+
+    // SAFETY：uri 为消息持有的 g_malloc 字符串；替换串用 g_malloc 分配
+    // （与 glib 释放器匹配），旧串 g_free 释放。
+    unsafe {
+        let bytes = new_uri.as_bytes();
+        let p = gstreamer_rtsp::glib::ffi::g_malloc(bytes.len() + 1) as *mut std::ffi::c_char;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
+        *p.add(bytes.len()) = 0;
+        let old = (*raw).type_data.request.uri;
+        (*raw).type_data.request.uri = p;
+        if !old.is_null() {
+            gstreamer_rtsp::glib::ffi::g_free(old as *mut std::ffi::c_void);
+        }
+    }
+    tracing::debug!("RTSP URI 重写完成（新值已省略 query 内容）");
+    true
 }
 
 /// 把 caps 名称翻译成人类可读的编码名（错误信息用）。
