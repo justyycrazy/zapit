@@ -94,6 +94,8 @@ pub struct ZapitApp {
     coordinator: Coordinator,
     /// 待执行的自动启动（ZAPIT_RTP / ZAPIT_RTSP / ZAPIT_AUTOPLAY；首次 logic 落地）
     pending_autostart: Option<SourceSpec>,
+    /// 上次媒体诊断记录时刻
+    last_media_diag: Instant,
 }
 
 impl ZapitApp {
@@ -163,6 +165,7 @@ impl ZapitApp {
             waker: None,
             coordinator: Coordinator::new(),
             pending_autostart,
+            last_media_diag: Instant::now() - Duration::from_secs(5),
         }
     }
 
@@ -223,6 +226,26 @@ impl eframe::App for ZapitApp {
         }
         self.coordinator
             .poll(&mut self.player, Instant::now());
+        // 播放中每 5 秒记录一次媒体诊断（分辨率/帧率/码率——排查画面异常用）
+        if self.coordinator.phase == Phase::Playing {
+            let now = Instant::now();
+            if now.duration_since(self.last_media_diag) >= Duration::from_secs(5) {
+                self.last_media_diag = now;
+                if let Some(p) = &self.player {
+                    let info = p.media_info();
+                    tracing::info!(
+                        "媒体诊断: codec={:?}, 分辨率={:?}x{:?}, fps={:?}, 码率={:?}, hwdec={:?}",
+                        info.video_codec,
+                        info.video_width,
+                        info.video_height,
+                        info.video_fps,
+                        info.video_bitrate,
+                        info.hwdec
+                    );
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         // 活动阶段需周期性驱动状态机：egui 无事件时不重绘、logic() 不被调用，
         // 没有周期重绘会让协调器停在中间状态（如 HLS 就绪检测永不推进）。
         // Playing 由 mpv 渲染回调唤醒，无需此处请求。

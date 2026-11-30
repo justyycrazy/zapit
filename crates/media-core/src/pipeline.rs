@@ -52,7 +52,8 @@ pub(crate) struct NormalizedPipeline {
 
 /// RTSP 路径回调所需的元素/pad 引用（从尾部接线阶段传递给回调连接阶段）。
 struct RtspPadCtx {
-    funnel_v: gst::Element,
+    /// ES 视频前置 parse（nal→au 聚合；depay 输出链接到它的 sink）
+    h264parse_es: gst::Element,
     funnel_a: gst::Element,
     aacparse_es: gst::Element,
     demux_sink: gst::Pad,
@@ -285,6 +286,12 @@ impl NormalizedPipeline {
             PipelineSource::Rtsp(_) => {
                 let funnel_v = make_element("funnel")?;
                 let funnel_a = make_element("funnel")?;
+                // ES 视频前置 parse：rtph264depay 输出 alignment=nal 的独立 NAL
+                // 缓冲（多 slice 编码器每帧 ~4 个 slice NAL），必须先聚合成完整
+                // AU（同帧 slice 归并、SPS/PPS 并入 IDR）再进 funnel——否则下游
+                // h264parse 会把同帧 slice 拆成多个同 PTS 零时长 AU，mpv 逐帧
+                // 显示部分解码帧 → 马赛克画面。
+                let h264parse_es = make_element("h264parse")?;
                 // ES 音频直 copy：AAC 不转码（仅 parse 规整为 ADTS 供 mpegtsmux）
                 let aacparse_es = make_element("aacparse")?;
                 let adts_filter = make_element("capsfilter")?;
@@ -294,7 +301,12 @@ impl NormalizedPipeline {
                         .parse::<gst::Caps>()
                         .expect("adts caps"),
                 );
-                pipeline.add_many([&funnel_v, &funnel_a, &aacparse_es, &adts_filter])?;
+                pipeline.add_many([&h264parse_es, &funnel_v, &funnel_a, &aacparse_es, &adts_filter])?;
+
+                h264parse_es
+                    .static_pad("src")
+                    .expect("h264parse_es src pad")
+                    .link(&funnel_v.request_pad_simple("sink_%u").expect("funnel_v sink"))?;
 
                 queue_video
                     .static_pad("src")
@@ -334,7 +346,7 @@ impl NormalizedPipeline {
                 }
 
                 rtsp_ctx = Some(RtspPadCtx {
-                    funnel_v,
+                    h264parse_es,
                     funnel_a,
                     aacparse_es,  // 注意：aacparse_es.sink 由回调链接 rtpmp4gdepay.src
                     demux_sink: demux.static_pad("sink").expect("tsdemux sink pad"),
@@ -353,7 +365,7 @@ impl NormalizedPipeline {
             let shared_cb = Arc::clone(&shared);
             let pipeline_cb = pipeline.clone();
             let demux_sink = ctx.demux_sink.clone();
-            let funnel_v = ctx.funnel_v.clone();
+            let h264parse_es = ctx.h264parse_es.clone();
             let aacparse_es = ctx.aacparse_es.clone();
             let pad_sinks = Arc::clone(&ctx.pad_sinks);
             rtsp.connect_pad_added(move |_src, pad| {
@@ -427,7 +439,7 @@ impl NormalizedPipeline {
                     && match branch {
                         "ts" => depay_src.link(&demux_sink).is_ok(),
                         "es-video" => depay_src
-                            .link(&funnel_v.request_pad_simple("sink_%u").expect("funnel_v sink"))
+                            .link(&h264parse_es.static_pad("sink").expect("h264parse_es sink"))
                             .is_ok(),
                         "es-audio" => depay_src
                             .link(&aacparse_es.static_pad("sink").expect("aacparse_es sink"))

@@ -58,6 +58,18 @@ pub enum PlayerEvent {
     SoftwareDecodeFallback(String),
 }
 
+/// 媒体信息快照（诊断用）。
+#[derive(Debug, Clone, Default)]
+pub struct MediaInfo {
+    pub video_codec: Option<String>,
+    pub video_width: Option<i64>,
+    pub video_height: Option<i64>,
+    pub video_fps: Option<f64>,
+    pub video_bitrate: Option<i64>,
+    pub audio_codec: Option<String>,
+    pub hwdec: Option<String>,
+}
+
 /// libmpv 播放器：`Mpv` 与 `RenderContext` 的受管组合。
 ///
 /// # SAFETY（unsafe 边界 1：自引用结构）
@@ -82,6 +94,9 @@ impl MpvPlayer {
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Result<Self, PlayerError> {
         let mut mpv = Mpv::with_initializer(|init| {
             init.set_property("config", false)?;
+            // mpv 内部日志走 stderr（诊断 HLS demux/解码问题用）
+            init.set_property("terminal", true)?;
+            init.set_property("msg-level", "all=info,cplayer=info,demux=info,lavf=info")?;
             init.set_property("load-scripts", false)?;
             // 嵌入渲染模式：视频输出交给 render API，而不是自建窗口
             init.set_property("vo", "libmpv")?;
@@ -158,17 +173,22 @@ impl MpvPlayer {
         self.render_error.take()
     }
 
-    /// 读取当前媒体摘要（视频编码、音频编码、实际解码方式）。
+    /// 读取当前媒体摘要（视频编码、分辨率/帧率、音频编码、实际解码方式）。
     /// 任意属性不可用时对应项为空。
-    pub fn media_info(&self) -> (Option<String>, Option<String>, Option<String>) {
+    pub fn media_info(&self) -> MediaInfo {
         let Some(mpv) = self.mpv.as_deref() else {
-            return (None, None, None);
+            return MediaInfo::default();
         };
-        (
-            mpv.get_property::<String>("video-codec").ok(),
-            mpv.get_property::<String>("audio-codec").ok(),
-            mpv.get_property::<String>("hwdec-current").ok(),
-        )
+        let get_s = |name: &str| mpv.get_property::<String>(name).ok();
+        MediaInfo {
+            video_codec: get_s("video-codec"),
+            video_width: mpv.get_property::<i64>("width").ok(),
+            video_height: mpv.get_property::<i64>("height").ok(),
+            video_fps: mpv.get_property::<f64>("container-fps").ok(),
+            video_bitrate: mpv.get_property::<i64>("video-bitrate").ok(),
+            audio_codec: get_s("audio-codec"),
+            hwdec: get_s("hwdec-current"),
+        }
     }
 
     /// 提交播放命令（当前实现为 UI 线程同步执行；
