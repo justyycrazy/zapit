@@ -286,12 +286,27 @@ impl NormalizedPipeline {
             PipelineSource::Rtsp(_) => {
                 let funnel_v = make_element("funnel")?;
                 let funnel_a = make_element("funnel")?;
-                // ES 视频前置 parse：rtph264depay 输出 alignment=nal 的独立 NAL
-                // 缓冲（多 slice 编码器每帧 ~4 个 slice NAL），必须先聚合成完整
-                // AU（同帧 slice 归并、SPS/PPS 并入 IDR）再进 funnel——否则下游
-                // h264parse 会把同帧 slice 拆成多个同 PTS 零时长 AU，mpv 逐帧
-                // 显示部分解码帧 → 马赛克画面。
+                // ES 视频前置 parse + AU 对齐强制：rtph264depay 输出 alignment=nal
+                // 的逐 NAL buffer（多 slice 编码器每帧 ~4 个 slice NAL）。若不强制
+                // AU 对齐，caps 协商保持 nal 透传，产生两类故障（真实源实测）：
+                // 1. 每帧拆成多个 mini-PES，其中非首 slice 的 PES 无 PTS——mpv/
+                //    ffmpeg TS demux 层对时间戳无效的包直接丢弃 → 解码器永久缺
+                //    slice → 画面只渲染 slice 1（顶部条带）+ 涂抹；
+                // 2. 逐 slice buffer 的 DELTA_UNIT 标志不可靠 → hlssink2(splitmuxsink)
+                //    分段切点落在任意帧，段首非 IDR → 播放端中途加入最长 1 个
+                //    GOP 无法解码。
+                // capsfilter 强制 alignment=au 后：h264parse 聚合同帧 slice 为一个
+                // AU buffer（一个 PES=一帧、PTS 完整、SPS/PPS 并入 IDR），splitmux
+                // 按关键帧切段。离线验证：聚合输出逐 slice NAL 与源逐字节一致
+                // （140/140），PES 序列严格递增。
                 let h264parse_es = make_element("h264parse")?;
+                let es_au_filter = make_element("capsfilter")?;
+                es_au_filter.set_property(
+                    "caps",
+                    &"video/x-h264,alignment=au,stream-format=byte-stream"
+                        .parse::<gst::Caps>()
+                        .expect("ES AU caps"),
+                );
                 // ES 音频直 copy：AAC 不转码（仅 parse 规整为 ADTS 供 mpegtsmux）
                 let aacparse_es = make_element("aacparse")?;
                 let adts_filter = make_element("capsfilter")?;
@@ -301,11 +316,17 @@ impl NormalizedPipeline {
                         .parse::<gst::Caps>()
                         .expect("adts caps"),
                 );
-                pipeline.add_many([&h264parse_es, &funnel_v, &funnel_a, &aacparse_es, &adts_filter])?;
+                pipeline.add_many(
+                    [&h264parse_es, &es_au_filter, &funnel_v, &funnel_a, &aacparse_es, &adts_filter],
+                )?;
 
                 h264parse_es
                     .static_pad("src")
                     .expect("h264parse_es src pad")
+                    .link(&es_au_filter.static_pad("sink").expect("es_au_filter sink"))?;
+                es_au_filter
+                    .static_pad("src")
+                    .expect("es_au_filter src pad")
                     .link(&funnel_v.request_pad_simple("sink_%u").expect("funnel_v sink"))?;
 
                 queue_video

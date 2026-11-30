@@ -94,15 +94,17 @@ impl MpvPlayer {
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Result<Self, PlayerError> {
         let mut mpv = Mpv::with_initializer(|init| {
             init.set_property("config", false)?;
-            // mpv 内部日志走 stderr（诊断 HLS demux/解码问题用）
-            init.set_property("terminal", true)?;
-            init.set_property("msg-level", "all=info,cplayer=info,demux=info,lavf=info")?;
             init.set_property("load-scripts", false)?;
             // 嵌入渲染模式：视频输出交给 render API，而不是自建窗口
             init.set_property("vo", "libmpv")?;
-            // mpv 内部日志走 stderr（tracing 文件捕获），用于诊断 AO/VO 问题
+            // mpv 内部日志走 stderr（tracing 文件捕获）。demux/lavf 用于诊断
+            // HLS 分段、时间戳与丢包问题；ao/vo 用于诊断输出问题。
+            // （注意：msg-level 只能设置一次——第二次 set 会整体覆盖第一组）
             init.set_property("terminal", true)?;
-            init.set_property("msg-level", "all=info,ao=debug,vo=debug")?;
+            init.set_property(
+                "msg-level",
+                "all=info,cplayer=info,demux=debug,lavf=info,ao=debug,vo=debug",
+            )?;
             Ok(())
         })
         .map_err(|e| PlayerError::MpvInit(e.to_string()))?;
