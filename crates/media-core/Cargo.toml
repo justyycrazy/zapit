@@ -18,3 +18,5 @@ tracing.workspace = true
 # 集成测试的日志初始化与本地 RTSP 模拟服务
 tracing-subscriber.workspace = true
 gstreamer-rtsp-server = "0.25"
+# 门控测试补注册 appsrc/appsink 元素工厂（gst-rtsp-server TCP 推流需要）
+gstreamer-app = "0.25"

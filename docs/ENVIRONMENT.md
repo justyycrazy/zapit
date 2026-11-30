@@ -23,6 +23,13 @@
 
 版本对齐：本仓库在 GStreamer **1.28.9** 上开发验证；1.28.x 均可。
 
+> **已知安装问题**：MSVC 安装包自带残缺的 `gstpython.dll`（依赖未安装
+> 的 Python 绑定）。进程内插件注册扫描部分加载它会损坏堆（zapit 偶发
+> 无声退出、测试偶发堆损坏的根因）。产品构建已由 build.rs 自动排除；
+> 建议有管理员权限时把系统插件目录
+> `C:\Program Files\gstreamer\1.0\msvc_x86_64\lib\gstreamer-1.0\gstpython.dll`
+> 改名为 `.disabled`（门控测试脚本也会自动构造剔除副本）。
+
 ## 3. mpv-dev-lgpl（libmpv 开发包）
 
 1. 下载 mpv 官方 **lgpl** 构建的 mpv-dev 包（x86_64），版本与本机锁定一致：

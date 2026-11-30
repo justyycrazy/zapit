@@ -11,6 +11,22 @@ set -u
 export ZAPIT_GST_ITEST=1
 cd "$(dirname "$0")/.." || exit 1
 
+# GStreamer 运行时 DLL 加载路径（自足：不依赖调用方 PATH）。
+GSBIN="/c/Program Files/gstreamer/1.0/msvc_x86_64/bin"
+if [ -d "$GSBIN" ]; then
+  export PATH="$GSBIN:$PATH"
+fi
+
+# 插件路径防护：直接复用 cargo build 产出的定向插件目录
+# （target/debug/gstreamer-plugins——白名单复制，天然不含残缺的
+# gstpython.dll，见 docs/BUILD.md 已知问题）。前置条件：先 cargo build。
+# 注意：GST_PLUGIN_SYSTEM_PATH 必须是 Windows 形式的路径（盘符），
+# MSYS 的 /c/... 形式 GStreamer 无法解析——用 cygpath 转换。
+GATED_PLUGINS="$(cygpath -w "$PWD/target/debug/gstreamer-plugins")"
+if [ -d "$PWD/target/debug/gstreamer-plugins" ]; then
+  export GST_PLUGIN_SYSTEM_PATH="$GATED_PLUGINS"
+fi
+
 TESTS=(
   rtsp_auth_failure
   rtsp_auto_negotiates
@@ -25,9 +41,11 @@ TESTS=(
 )
 
 pass=0; fail=0; failed_names=()
+LOGDIR="$PWD/target/gated-logs"
+mkdir -p "$LOGDIR"
 for t in "${TESTS[@]}"; do
   echo "=== $t"
-  log="$(mktemp)"
+  log="$LOGDIR/$t.log"
   if cargo test -p media-core --test rtsp "$t" -- --test-threads=1 >"$log" 2>&1; then
     pass=$((pass + 1)); echo "  PASS"
   else
@@ -36,7 +54,7 @@ for t in "${TESTS[@]}"; do
 done
 
 echo "=== production (RTP 全链)"
-log="$(mktemp)"
+log="$LOGDIR/production.log"
 if cargo test -p media-core --test production -- --test-threads=1 >"$log" 2>&1; then
   pass=$((pass + 1)); echo "  PASS"
 else

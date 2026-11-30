@@ -36,4 +36,6 @@ hls-runtime = { path = "../../hls-runtime" }
 # 生命周期集成测试：本地 gst-rtsp-server 模拟源与进程内 RTP 推流
 gstreamer = "0.25"
 gstreamer-rtsp-server = "0.25"
+# 测试进程内补注册 appsrc/appsink 元素工厂（rtsp-server TCP 推流需要）
+gstreamer-app = "0.25"
 tracing-subscriber.workspace = true

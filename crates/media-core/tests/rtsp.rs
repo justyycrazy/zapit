@@ -31,6 +31,7 @@ fn itest_enabled() -> bool {
 }
 
 fn init_logging() {
+    use gstreamer::glib::prelude::StaticType as _;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -38,6 +39,28 @@ fn init_logging() {
         )
         .with_target(true)
         .try_init();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    // 向默认注册表补注册 appsrc/appsink 元素工厂。产品经
+    // gst_app::AppSrc::builder（库 GType 直接实例化）不需要插件注册，
+    // 但本文件的 in-process gst-rtsp-server 以
+    // gst_element_factory_make("appsink") 创建 TCP 推流 sink，需要
+    // factory——用官方 gst_element_register(NULL 插件) 补注册 gst_app
+    // 库类型，避免为此随产品分发 gstapp.dll（同一份 C 实现，仅补
+    // 注册入口）。
+    gstreamer::Element::register(
+        None::<&gstreamer::Plugin>,
+        "appsrc",
+        gstreamer::Rank::PRIMARY,
+        gstreamer_app::AppSrc::static_type(),
+    )
+    .expect("补注册 appsrc 元素工厂");
+    gstreamer::Element::register(
+        None::<&gstreamer::Plugin>,
+        "appsink",
+        gstreamer::Rank::PRIMARY,
+        gstreamer_app::AppSink::static_type(),
+    )
+    .expect("补注册 appsink 元素工厂");
 }
 
 fn pick_free_udp_port() -> u16 {

@@ -109,9 +109,46 @@ fn init_test_env() {
             .with_env_filter(tracing_subscriber::EnvFilter::new("info,windows_egui=debug,media_core=info"))
             .with_test_writer()
             .try_init();
+        // 防护：避免扫描系统全量插件目录——其中残缺的 gstpython.dll 在
+        // 进程内注册扫描时以约 30% 概率损坏堆（见 docs/BUILD.md 已知问题）。
+        // 优先使用 build.rs 白名单复制产物（无 gstpython）。
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
+            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let targeted = manifest
+                .join("../../../target/debug/gstreamer-plugins")
+                .canonicalize()
+                .unwrap_or_else(|_| {
+                    manifest.join("../../../target/debug/gstreamer-plugins")
+                });
+            if targeted.is_dir() {
+                // SAFETY：测试初始化早期、GStreamer 初始化前；单次写入。
+                unsafe {
+                    std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &targeted);
+                }
+            }
+        }
         // 必须经 media_core 的初始化（设置 GST_PLUGIN_SYSTEM_PATH 后再 init）；
         // 直接 gstreamer::init() 会因插件注册表缺失丢 rtspsrc 等工厂。
         media_core::ensure_gstreamer().expect("GStreamer 初始化（需 GStreamer bin 在 PATH）");
+        // 向默认注册表补注册 appsrc/appsink 元素工厂：产品经
+        // gst_app::AppSrc::builder（库 GType 实例化）不需要插件注册，
+        // 但本文件的 in-process gst-rtsp-server 以 factory 方式创建
+        // appsink（TCP 推流），需要 factory（同 rtsp.rs 门控测试）。
+        use gstreamer::glib::prelude::StaticType as _;
+        gstreamer::Element::register(
+            None::<&gstreamer::Plugin>,
+            "appsrc",
+            gstreamer::Rank::PRIMARY,
+            gstreamer_app::AppSrc::static_type(),
+        )
+        .expect("补注册 appsrc 元素工厂");
+        gstreamer::Element::register(
+            None::<&gstreamer::Plugin>,
+            "appsink",
+            gstreamer::Rank::PRIMARY,
+            gstreamer_app::AppSink::static_type(),
+        )
+        .expect("补注册 appsink 元素工厂");
     });
 }
 
