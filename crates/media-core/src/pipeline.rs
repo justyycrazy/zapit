@@ -50,14 +50,71 @@ pub(crate) struct NormalizedPipeline {
     shared: Arc<Mutex<SharedLinkState>>,
 }
 
+/// RTSP 路径回调所需的元素/pad 引用（从尾部接线阶段传递给回调连接阶段）。
+struct RtspPadCtx {
+    funnel_v: gst::Element,
+    funnel_a: gst::Element,
+    aacparse_es: gst::Element,
+    demux_sink: gst::Pad,
+    pad_sinks: Arc<Mutex<Vec<gst::Element>>>,
+}
+
+/// 把无法处理的 pad 兜底到 fakesink（防 NOT_LINKED 总线崩溃）。
+/// fakesink 归还池复用（保留在管线中直到 shutdown）。
+fn sink_to_fakesink(pad_sinks: &Mutex<Vec<gst::Element>>, pad: &gst::Pad, caps_name: &str) {
+    let mut sinks = pad_sinks.lock().expect("pad sink 锁中毒");
+    if let Some(sink) = sinks.pop() {
+        let sink_pad = sink.static_pad("sink").expect("fakesink sink pad");
+        if pad.link(&sink_pad).is_ok() {
+            tracing::debug!("RTSP pad 已兜底到 fakesink: {caps_name}");
+        }
+        sinks.push(sink); // 归还复用
+    }
+}
+
+/// 已完成的媒体形态（决定 Descriptor 与标准化计划）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaShape {
+    /// RTP/MPEG-TS：H.264 + MP2（TS 内解复用）。
+    MpegTsInRtp,
+    /// RTSP ES 直推：H.264 + AAC（各自独立 RTP 流）。
+    RtpEsH264Aac,
+}
+
 /// 回调线程与主循环共享的链接状态。
 #[derive(Debug, Default)]
 struct SharedLinkState {
-    video_linked: bool,
-    audio_linked: bool,
+    /// TS 形态：tsdemux 输出的视频/音频 pad 已链接。
+    ts_video_linked: bool,
+    ts_audio_linked: bool,
+    /// ES 形态：rtph264depay / rtpmp4gdepay 链路已建立。
+    es_video_linked: bool,
+    es_audio_linked: bool,
     /// 任一动态 pad 已出现（RTSP 路径区分“PLAY 后无数据”与“数据不完整”）
     first_pad_seen: bool,
     error: Option<ProductionError>,
+}
+
+impl SharedLinkState {
+    /// 完成的媒体形态：TS 双流齐备，或 ES 双流齐备。
+    fn completed_shape(&self) -> Option<MediaShape> {
+        if self.ts_video_linked && self.ts_audio_linked {
+            Some(MediaShape::MpegTsInRtp)
+        } else if self.es_video_linked && self.es_audio_linked {
+            Some(MediaShape::RtpEsH264Aac)
+        } else {
+            None
+        }
+    }
+}
+
+impl MediaShape {
+    pub(crate) fn descriptor(self) -> SourceDescriptor {
+        match self {
+            MediaShape::MpegTsInRtp => SourceDescriptor::h264_mp2_ts(),
+            MediaShape::RtpEsH264Aac => SourceDescriptor::h264_aac_es(),
+        }
+    }
 }
 
 impl NormalizedPipeline {
@@ -70,16 +127,12 @@ impl NormalizedPipeline {
         let pipeline = gst::Pipeline::new();
 
         // 动态 pad 链接状态（源头与 tsdemux 两级回调线程写入，主循环读取）
-        let shared = Arc::new(Mutex::new(SharedLinkState {
-            video_linked: false,
-            audio_linked: false,
-            first_pad_seen: false,
-            error: None,
-        }));
+        let shared = Arc::new(Mutex::new(SharedLinkState::default()));
 
         // ---- 源头 ----
         let mut appsrc_opt: Option<gst_app::AppSrc> = None;
         let demux: gst::Element;
+        let mut rtsp_elem: Option<gst::Element> = None;
         match source {
             PipelineSource::RtpAppSrc => {
                 let appsrc = gst_app::AppSrc::builder()
@@ -154,108 +207,8 @@ impl NormalizedPipeline {
                     }
                 }
 
-                // 兜底 fakesink：rtspsrc 不支持/忽略的 pad 也必须被链接，
-                // 否则 rtspsrc 推数据到未链接 pad 会以 NOT_LINKED 总线错误
-                // 抢在结构化错误之前（异步 pad 无法撤销链接决策）
-                let mut pad_sinks: Vec<gst::Element> = Vec::new();
-                for _ in 0..4 {
-                    let sink = make_element("fakesink")?;
-                    sink.set_property("sync", false);
-                    sink.set_property("async", false);
-                    pipeline.add(&sink)?;
-                    pad_sinks.push(sink);
-                }
-                let pad_sinks = Arc::new(Mutex::new(pad_sinks));
-
-                // rtspsrc 动态 pad 输出原始 RTP（application/x-rtp + encoding-name），
-                // 解负载由本管线负责：MP2T 就地挂 rtpmp2tdepay 接入 tsdemux；
-                // 其余 encoding 记录结构化错误并兜底 fakesink。
-                // 回调在流线程执行：pad 出现后立即推数据，必须同步完成链接。
-                let shared_cb = Arc::clone(&shared);
-                let pipeline_cb = pipeline.clone();
-                let demux_sink = demux.static_pad("sink").expect("tsdemux sink pad");
-                rtsp.connect_pad_added(move |_src, pad| {
-                    let mut state = shared_cb.lock().expect("链接状态锁中毒");
-                    state.first_pad_seen = true;
-                    let caps = pad.current_caps().or_else(|| Some(pad.query_caps(None)));
-                    let structure = caps.and_then(|c| c.structure(0).map(|s| s.to_owned()));
-                    let caps_name = structure
-                        .as_ref()
-                        .map(|s| s.name().to_string())
-                        .unwrap_or_else(|| "<unknown>".into());
-                    tracing::info!("RTSP pad: {caps_name}");
-
-                    // MP2T over RTP：就地创建 depay 接入 tsdemux（受支持的唯一形态）
-                    if caps_name == "application/x-rtp" && state.error.is_none() {
-                        let encoding = structure
-                            .as_ref()
-                            .and_then(|s| s.get::<String>("encoding-name").ok())
-                            .unwrap_or_default();
-                        if encoding == "MP2T" || encoding == "MP2T-ES" {
-                            tracing::info!("RTSP 流确认: MPEG-TS over RTP ({encoding})");
-                            let depay = match gst::ElementFactory::make("rtpmp2tdepay")
-                                .build()
-                            {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    state.error = Some(ProductionError::PipelineBuild(
-                                        format!("创建 rtpmp2tdepay 失败: {e}"),
-                                    ));
-                                    return;
-                                }
-                            };
-                            if let Err(e) = pipeline_cb.add(&depay) {
-                                state.error = Some(ProductionError::PipelineBuild(format!(
-                                    "添加 depay 失败: {e}"
-                                )));
-                                return;
-                            }
-                            let depay_sink =
-                                depay.static_pad("sink").expect("depay sink pad");
-                            let depay_src =
-                                depay.static_pad("src").expect("depay src pad");
-                            if pad.link(&depay_sink).is_ok()
-                                && depay_src.link(&demux_sink).is_ok()
-                            {
-                                // 元素状态跟随管线（已 PLAYING 中加入需同步）
-                                if let Err(e) =
-                                    depay.sync_state_with_parent()
-                                {
-                                    state.error =
-                                        Some(ProductionError::PipelineBuild(format!(
-                                            "depay 状态同步失败: {e}"
-                                        )));
-                                }
-                                return;
-                            }
-                            state.error = Some(ProductionError::PipelineBuild(
-                                "链接 RTSP RTP pad → depay → tsdemux 失败".into(),
-                            ));
-                            return;
-                        }
-                        // 非 MP2T 的 RTP 负载：按 encoding 分类报错
-                        if encoding.starts_with("H26") {
-                            state.error = Some(ProductionError::UnsupportedVideoCodec(format!(
-                                "{} (RTSP 直推 elementary stream，首版仅支持 RTP/MPEG-TS)",
-                                describe_codec_name(&format!("video/x-{}", encoding.to_lowercase()))
-                            )));
-                        } else {
-                            state.error = Some(ProductionError::UnsupportedContainer(format!(
-                                "RTP 负载 encoding-name={encoding}（首版仅支持 MP2T）"
-                            )));
-                        }
-                    }
-
-                    // 非 RTP pad 或已记录错误：兜底 fakesink 防 NOT_LINKED 总线崩溃
-                    let mut sinks = pad_sinks.lock().expect("pad sink 锁中毒");
-                    if let Some(sink) = sinks.pop() {
-                        let sink_pad = sink.static_pad("sink").expect("fakesink sink pad");
-                        if pad.link(&sink_pad).is_ok() {
-                            tracing::debug!("RTSP pad 已兜底到 fakesink: {caps_name}");
-                        }
-                        sinks.push(sink); // 归还复用（保留在管线中直到 shutdown）
-                    }
-                });
+                // 兜底 fakesink 池在尾部构建后创建（见下方 RTSP 回调连接处）
+                rtsp_elem = Some(rtsp);
             }
         }
 
@@ -297,7 +250,6 @@ impl NormalizedPipeline {
             &hls,
         ])?;
 
-        queue_video.link(&h264parse)?;
         queue_audio.link(&audioparse)?;
         audioparse.link(&dec)?;
         dec.link(&audioconvert)?;
@@ -316,14 +268,202 @@ impl NormalizedPipeline {
             .static_pad("src")
             .expect("h264parse src pad")
             .link(&hls_video_pad)?;
-        aacparse
-            .static_pad("src")
-            .expect("aacparse src pad")
-            .link(&hls_audio_pad)?;
+
+        // 视频入口与音频出口按源头接线：
+        // - RTP：queue_video → h264parse；aacparse → hls.audio
+        // - RTSP：queue_video → funnel_v → h264parse；aacparse → funnel_a → hls.audio
+        //   （funnel 让 TS 形态与 ES 形态共用同一套 hlssink2 分支）
+        let mut rtsp_ctx: Option<RtspPadCtx> = None;
+        match source {
+            PipelineSource::RtpAppSrc => {
+                queue_video.link(&h264parse)?;
+                aacparse
+                    .static_pad("src")
+                    .expect("aacparse src pad")
+                    .link(&hls_audio_pad)?;
+            }
+            PipelineSource::Rtsp(_) => {
+                let funnel_v = make_element("funnel")?;
+                let funnel_a = make_element("funnel")?;
+                // ES 音频直 copy：AAC 不转码（仅 parse 规整为 ADTS 供 mpegtsmux）
+                let aacparse_es = make_element("aacparse")?;
+                let adts_filter = make_element("capsfilter")?;
+                adts_filter.set_property(
+                    "caps",
+                    &"audio/mpeg,mpegversion=4,stream-format=adts"
+                        .parse::<gst::Caps>()
+                        .expect("adts caps"),
+                );
+                pipeline.add_many([&funnel_v, &funnel_a, &aacparse_es, &adts_filter])?;
+
+                queue_video
+                    .static_pad("src")
+                    .expect("queue_video src")
+                    .link(&funnel_v.request_pad_simple("sink_%u").expect("funnel_v sink"))?;
+                funnel_v
+                    .static_pad("src")
+                    .expect("funnel_v src pad")
+                    .link(&h264parse.static_pad("sink").expect("h264parse sink"))?;
+                aacparse
+                    .static_pad("src")
+                    .expect("aacparse src pad")
+                    .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
+                aacparse_es
+                    .static_pad("src")
+                    .expect("aacparse_es src pad")
+                    .link(&adts_filter.static_pad("sink").expect("adts_filter sink"))?;
+                adts_filter
+                    .static_pad("src")
+                    .expect("adts_filter src pad")
+                    .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
+                funnel_a
+                    .static_pad("src")
+                    .expect("funnel_a src pad")
+                    .link(&hls_audio_pad)?;
+
+                // 兜底 fakesink：rtspsrc 不支持/忽略的 pad 也必须被链接，
+                // 否则 rtspsrc 推数据到未链接 pad 会以 NOT_LINKED 总线错误
+                // 抢在结构化错误之前（异步 pad 无法撤销链接决策）
+                let mut pad_sinks: Vec<gst::Element> = Vec::new();
+                for _ in 0..4 {
+                    let sink = make_element("fakesink")?;
+                    sink.set_property("sync", false);
+                    sink.set_property("async", false);
+                    pipeline.add(&sink)?;
+                    pad_sinks.push(sink);
+                }
+
+                rtsp_ctx = Some(RtspPadCtx {
+                    funnel_v,
+                    funnel_a,
+                    aacparse_es,  // 注意：aacparse_es.sink 由回调链接 rtpmp4gdepay.src
+                    demux_sink: demux.static_pad("sink").expect("tsdemux sink pad"),
+                    pad_sinks: Arc::new(Mutex::new(pad_sinks)),
+                });
+            }
+        }
 
         // tsdemux 动态 pad 回调使用上方已创建的 shared 状态
         let video_sink_pad = queue_video.static_pad("sink").expect("queue video sink pad");
         let audio_sink_pad = queue_audio.static_pad("sink").expect("queue audio sink pad");
+
+        // ---- RTSP 专属：rtspsrc 动态 pad 回调（流线程，同步链接）----
+        // funnel 已在上方接线：两条形态分支共用 hlssink2 分支。
+        if let (Some(rtsp), Some(ctx)) = (rtsp_elem.as_ref(), rtsp_ctx.as_ref()) {
+            let shared_cb = Arc::clone(&shared);
+            let pipeline_cb = pipeline.clone();
+            let demux_sink = ctx.demux_sink.clone();
+            let funnel_v = ctx.funnel_v.clone();
+            let aacparse_es = ctx.aacparse_es.clone();
+            let pad_sinks = Arc::clone(&ctx.pad_sinks);
+            rtsp.connect_pad_added(move |_src, pad| {
+                let mut state = shared_cb.lock().expect("链接状态锁中毒");
+                state.first_pad_seen = true;
+                let caps = pad.current_caps().or_else(|| Some(pad.query_caps(None)));
+                let structure = caps.and_then(|c| c.structure(0).map(|s| s.to_owned()));
+                let caps_name = structure
+                    .as_ref()
+                    .map(|s| s.name().to_string())
+                    .unwrap_or_else(|| "<unknown>".into());
+                let encoding = structure
+                    .as_ref()
+                    .and_then(|s| s.get::<String>("encoding-name").ok())
+                    .unwrap_or_default();
+                tracing::info!("RTSP pad: {caps_name} (encoding={encoding})");
+
+                if caps_name != "application/x-rtp" || state.error.is_some() {
+                    // RTCP 等非数据 pad / 已有结构化错误：兜底吞掉防 NOT_LINKED
+                    sink_to_fakesink(&pad_sinks, &pad, &caps_name);
+                    return;
+                }
+
+                // 按 encoding 就地创建对应 depay 并接入对应形态分支
+                let (factory, branch): (&str, &str) = match encoding.as_str() {
+                    "MP2T" | "MP2T-ES" => ("rtpmp2tdepay", "ts"),
+                    "H264" => ("rtph264depay", "es-video"),
+                    "MPEG4-GENERIC" => ("rtpmp4gdepay", "es-audio"),
+                    other => {
+                        if other.starts_with("H26") {
+                            state.error = Some(ProductionError::UnsupportedVideoCodec(
+                                format!(
+                                    "{} (RTSP 直推 elementary stream)",
+                                    describe_codec_name(&format!(
+                                        "video/x-{}",
+                                        other.to_lowercase()
+                                    ))
+                                ),
+                            ));
+                        } else {
+                            state.error = Some(ProductionError::UnsupportedContainer(
+                                format!("RTP 负载 encoding-name={other}（首版不支持）"),
+                            ));
+                        }
+                        sink_to_fakesink(&pad_sinks, &pad, &caps_name);
+                        return;
+                    }
+                };
+
+                let depay = match gst::ElementFactory::make(factory).build() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        state.error = Some(ProductionError::PipelineBuild(format!(
+                            "创建 {factory} 失败: {e}"
+                        )));
+                        sink_to_fakesink(&pad_sinks, &pad, &caps_name);
+                        return;
+                    }
+                };
+                if let Err(e) = pipeline_cb.add(&depay) {
+                    state.error = Some(ProductionError::PipelineBuild(format!(
+                        "添加 {factory} 失败: {e}"
+                    )));
+                    sink_to_fakesink(&pad_sinks, &pad, &caps_name);
+                    return;
+                }
+
+                let depay_sink = depay.static_pad("sink").expect("depay sink pad");
+                let depay_src = depay.static_pad("src").expect("depay src pad");
+                let linked = pad.link(&depay_sink).is_ok()
+                    && match branch {
+                        "ts" => depay_src.link(&demux_sink).is_ok(),
+                        "es-video" => depay_src
+                            .link(&funnel_v.request_pad_simple("sink_%u").expect("funnel_v sink"))
+                            .is_ok(),
+                        "es-audio" => depay_src
+                            .link(&aacparse_es.static_pad("sink").expect("aacparse_es sink"))
+                            .is_ok(),
+                        _ => false,
+                    };
+                if !linked {
+                    state.error = Some(ProductionError::PipelineBuild(format!(
+                        "链接 RTSP RTP pad → {factory}（{branch} 分支）失败"
+                    )));
+                    sink_to_fakesink(&pad_sinks, &pad, &caps_name);
+                    return;
+                }
+                // 元素已加入 PLAYING 管线：状态需同步
+                if let Err(e) = depay.sync_state_with_parent() {
+                    state.error = Some(ProductionError::PipelineBuild(format!(
+                        "depay 状态同步失败: {e}"
+                    )));
+                    sink_to_fakesink(&pad_sinks, &pad, &caps_name);
+                    return;
+                }
+
+                match branch {
+                    "ts" => tracing::info!("RTSP 流确认: MPEG-TS over RTP ({encoding})"),
+                    "es-video" => {
+                        state.es_video_linked = true;
+                        tracing::info!("视频流确认: H.264 ES (rtph264depay)");
+                    }
+                    "es-audio" => {
+                        state.es_audio_linked = true;
+                        tracing::info!("音频流确认: AAC ES (rtpmp4gdepay)");
+                    }
+                    _ => {}
+                }
+            });
+        }
 
         // pad-added 回调运行在 demux 流线程：tsdemux 创建 pad 后会立即推数据，
         // 因此必须在回调内同步完成链接（异步决策会让 demux 推到未链接 pad → NOT_LINKED）
@@ -347,14 +487,14 @@ impl NormalizedPipeline {
                         state.error = Some(ProductionError::UnsupportedVideoCodec(caps_name));
                         return;
                     }
-                    if !state.video_linked {
+                    if !state.ts_video_linked {
                         if let Err(e) = pad.link(&video_sink_pad) {
                             state.error = Some(ProductionError::PipelineBuild(format!(
                                 "链接视频 pad 失败: {e}"
                             )));
                             return;
                         }
-                        state.video_linked = true;
+                        state.ts_video_linked = true;
                         tracing::info!("视频流确认: H.264 ({caps_struct})");
                     }
                 } else if caps_name == "audio/mpeg" {
@@ -378,14 +518,14 @@ impl NormalizedPipeline {
                         state.error = Some(ProductionError::UnsupportedAudioCodec(caps_name));
                         return;
                     }
-                    if !state.audio_linked {
+                    if !state.ts_audio_linked {
                         if let Err(e) = pad.link(&audio_sink_pad) {
                             state.error = Some(ProductionError::PipelineBuild(format!(
                                 "链接音频 pad 失败: {e}"
                             )));
                             return;
                         }
-                        state.audio_linked = true;
+                        state.ts_audio_linked = true;
                         tracing::info!("音频流确认: MP2 ({caps_struct})");
                     }
                 } else if caps_name.starts_with("video/x-") {
@@ -426,14 +566,25 @@ impl NormalizedPipeline {
         self.pipeline.current_state() == gst::State::Playing
     }
 
-    /// 读取动态 pad 链接状态：返回 Ok(true) 表示音视频 pad 已齐备；
+    /// 读取动态 pad 链接状态：返回 Ok(true) 表示某一形态的音视频 pad 已齐备；
     /// 回调内发生的编码验证/链接错误经此转为主循环错误。
     pub fn poll_link_state(&self) -> Result<bool, ProductionError> {
         let state = self.shared.lock().expect("链接状态锁中毒");
         if let Some(e) = &state.error {
             return Err(e.clone());
         }
-        Ok(state.video_linked && state.audio_linked)
+        Ok(state.completed_shape().is_some())
+    }
+
+    /// 已完成的媒体形态（ poll_link_state 为 true 后调用）。
+    pub fn completed_shape(&self) -> Result<MediaShape, ProductionError> {
+        let state = self.shared.lock().expect("链接状态锁中毒");
+        if let Some(e) = &state.error {
+            return Err(e.clone());
+        }
+        state.completed_shape().ok_or_else(|| {
+            ProductionError::PipelineRuntime("链接完成后形态缺失（内部一致性）".into())
+        })
     }
 
     /// 任一动态 pad 是否已出现（RTSP：区分 PLAY 后无数据 vs 数据不完整）。

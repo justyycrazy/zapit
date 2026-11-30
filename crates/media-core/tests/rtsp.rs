@@ -51,7 +51,7 @@ const MP2T_LAUNCH: &str = "( \
     audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
     audioconvert ! avenc_mp2 bitrate=128000 ! mux. )";
 
-/// H.264 ES 工厂（首版明确不支持的 RTSP 形态，用于验证报错）。
+/// H.264 ES 视频-only 工厂（无音频：验证 ES 形态缺流的诊断路径）。
 const H264_ES_LAUNCH: &str = "( \
     videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
     videoconvert ! openh264enc enable-frame-skip=false bitrate=400000 ! \
@@ -232,6 +232,8 @@ fn rtsp_config(port: u16, transport: TransportMode, media_timeout: Duration) -> 
         transport,
         payload_mode: Default::default(),
         media_timeout,
+        user_id: None,
+        user_pw: None,
     })
 }
 
@@ -444,6 +446,70 @@ fn rtsp_udp_mode_explicit() {
     }
 }
 
+/// H.264+AAC ES 工厂（RTSP ES 直推：两条独立 RTP 流，非 MPEG-TS）。
+const H264_AAC_ES_LAUNCH: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 ! \
+    rtph264pay name=pay0 pt=96 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
+
+#[test]
+fn rtsp_es_h264_aac_full_chain() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_es_h264_aac_full_chain（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(H264_AAC_ES_LAUNCH);
+    let dir = std::env::temp_dir().join(format!("zapit-rtsp-es-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut descriptor_audio = None;
+    let mut running = false;
+    let mut failed = None;
+    wait_events(&handle, deadline, |ev| match ev {
+        ProductionEvent::DescriptorReady(d) => {
+            descriptor_audio = Some(d.audio);
+            false
+        }
+        ProductionEvent::Running => {
+            running = true;
+            false
+        }
+        ProductionEvent::Failed(e) => {
+            failed = Some(e.clone());
+            true
+        }
+        _ => false,
+    });
+    assert!(failed.is_none(), "生产失败: {failed:?}");
+    assert_eq!(
+        descriptor_audio,
+        Some(media_core::AudioCodec::Aac),
+        "ES 形态描述符音频应为 AAC"
+    );
+    assert!(running, "未达 Running");
+    let ready_at = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ready_at && !hls_ready(&dir) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(hls_ready(&dir), "HLS 未就绪");
+    handle.stop();
+    handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+    loop_.quit();
+    eprintln!("PASS: RTSP ES（H264+AAC）→ HLS 全链");
+}
+
 // ==================== SDP/编码不支持（H.264 ES 直推） ====================
 
 #[test]
@@ -478,16 +544,18 @@ fn rtsp_h264_es_reported_unsupported() {
     let _ = std::fs::remove_dir_all(&dir);
     loop_.quit();
     let Some(e) = failed else {
-        panic!("H.264 ES 直推未报错（60s 超时）");
+        panic!("视频-only ES 未报错（60s 超时）");
     };
+    // ES 支持扩展后：H264 视频 pad 正常接入（es_video），但音频永不出现 →
+    // 超时诊断路径 MissingStreams（视频-only 不在首版支持组合内）
     assert!(
         matches!(
             e,
-            ProductionError::UnsupportedVideoCodec(_) | ProductionError::UnsupportedContainer(_)
+            ProductionError::MissingStreams | ProductionError::UnsupportedVideoCodec(_)
         ),
         "错误分类不符: {e}"
     );
-    eprintln!("PASS: H.264 ES 直推 → 明确报不支持");
+    eprintln!("PASS: 视频-only ES → 明确报缺流/不支持");
 }
 
 // ==================== 负路径（假服务器） ====================

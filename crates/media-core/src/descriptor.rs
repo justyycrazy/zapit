@@ -28,12 +28,23 @@ pub struct SourceDescriptor {
 }
 
 impl SourceDescriptor {
-    /// 唯一受支持的描述符（阶段 2）。
+    /// RTP/MPEG-TS 中的 H.264 + MP2（RTP 组播与 RTSP/TS 共用）。
     pub fn h264_mp2_ts() -> Self {
         Self {
             video: VideoCodec::H264,
             audio: AudioCodec::Mp2,
             container: "mpeg-ts-in-rtp",
+        }
+    }
+
+    /// RTSP 直推 ES：H.264 视频 + AAC 音频（AAC 直 copy 不转码）。
+    /// （阶段 3 末经用户确认的规格扩展；输出 AAC 参数随源，与
+    /// 固定 48k/stereo/192k 规格存在偏差——转码规格仅约束 MP2 路径。）
+    pub fn h264_aac_es() -> Self {
+        Self {
+            video: VideoCodec::H264,
+            audio: AudioCodec::Aac,
+            container: "rtp-es-rtsp",
         }
     }
 }
@@ -58,12 +69,15 @@ impl Default for HlsOutputSpec {
 
 /// 标准化计划：由 Descriptor 派生的管线构建说明。
 ///
-/// 阶段 2 实现只有一条：H264 copy + MP2→AAC-LC(48k/stereo/192k) + MPEG-TS 分片。
-/// `plan_for` 是静态注册表入口：不认识的 Descriptor 返回错误（不猜测）。
+/// 当前两条计划（静态注册表）：H264 copy + MP2→AAC-LC 转码；H264 copy +
+/// AAC 直 copy（RTSP ES）。`plan_for` 是注册表入口：不认识的 Descriptor
+/// 返回错误（不猜测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalizationPlan {
-    /// H.264 直拷 + MP2 解码转 AAC-LC + hlssink2。
+    /// H.264 直拷 + MP2 解码转 AAC-LC + hlssink2（RTP/MPEG-TS 路径）。
     H264CopyMp2ToAac,
+    /// H.264 直拷 + AAC 直 copy + hlssink2（RTSP H.264+AAC ES 路径）。
+    H264CopyAacPassthrough,
 }
 
 pub fn plan_for(descriptor: &SourceDescriptor) -> Result<NormalizationPlan, crate::ProductionError> {
@@ -71,8 +85,13 @@ pub fn plan_for(descriptor: &SourceDescriptor) -> Result<NormalizationPlan, crat
         (VideoCodec::H264, AudioCodec::Mp2, "mpeg-ts-in-rtp") => {
             Ok(NormalizationPlan::H264CopyMp2ToAac)
         }
+        (VideoCodec::H264, AudioCodec::Aac, "rtp-es-rtsp") => {
+            Ok(NormalizationPlan::H264CopyAacPassthrough)
+        }
         (VideoCodec::H264, AudioCodec::Aac, "mpeg-ts-in-rtp") => Err(
-            crate::ProductionError::UnsupportedAudioCodec("AAC（首版源规格不含）".into()),
+            crate::ProductionError::UnsupportedAudioCodec(
+                "MPEG-TS 中的 AAC（首版仅支持 ES 直推形态）".into(),
+            ),
         ),
         (v, a, c) => Err(crate::ProductionError::UnsupportedContainer(format!(
             "组合不支持: video={v:?}, audio={a:?}, container={c}"

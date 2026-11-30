@@ -227,12 +227,12 @@ fn run_rtsp_production(
     let _ = evt_tx.send(ProductionEvent::Connecting);
     tracing::info!("RTSP 连接: {}", rtsp_cfg.display());
 
-    let descriptor = SourceDescriptor::h264_mp2_ts();
-    let _plan = crate::plan_for(&descriptor)?;
-
+    // 形态判定推迟到动态 pad 链接完成（TS 或 ES 由 SDP/负载决定）；
+    // 描述符由实际形态派生，plan_for 做最终规格校验。
+    let pipeline_descriptor = SourceDescriptor::h264_mp2_ts(); // tsdemux 回调的验证 hint
     let pipe = crate::pipeline::NormalizedPipeline::build(
         &hls,
-        &descriptor,
+        &pipeline_descriptor,
         &crate::pipeline::PipelineSource::Rtsp(rtsp_cfg.clone()),
     )?;
     let _ = evt_tx.send(ProductionEvent::Negotiating);
@@ -254,6 +254,10 @@ fn run_rtsp_production(
             let complete = pipe.poll_link_state()?;
             if complete && !descriptor_sent {
                 descriptor_sent = true;
+                // 形态决定描述符（TS: H264+MP2；ES: H264+AAC），plan_for 校验规格
+                let shape = pipe.completed_shape()?;
+                let descriptor = shape.descriptor();
+                let _plan = crate::plan_for(&descriptor)?;
                 let _ = evt_tx.send(ProductionEvent::DescriptorReady(descriptor.clone()));
                 playing_deadline =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
