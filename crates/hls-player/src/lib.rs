@@ -99,12 +99,16 @@ impl MpvPlayer {
             init.set_property("vo", "libmpv")?;
             // mpv 内部日志走 stderr（tracing 文件捕获）。demux/lavf 用于诊断
             // HLS 分段、时间戳与丢包问题；ao/vo 用于诊断输出问题。
+            // debug 构档打开逐包细节（排查分段/时间戳问题用）；
+            // release 构档收敛为 info，避免日志噪声。
             // （注意：msg-level 只能设置一次——第二次 set 会整体覆盖第一组）
             init.set_property("terminal", true)?;
-            init.set_property(
-                "msg-level",
-                "all=info,cplayer=info,demux=debug,lavf=info,ao=debug,vo=debug",
-            )?;
+            let msg_level = if cfg!(debug_assertions) {
+                "all=info,cplayer=info,demux=debug,lavf=info,ao=debug,vo=debug"
+            } else {
+                "all=info,cplayer=info,demux=info,lavf=info"
+            };
+            init.set_property("msg-level", msg_level)?;
             Ok(())
         })
         .map_err(|e| PlayerError::MpvInit(e.to_string()))?;

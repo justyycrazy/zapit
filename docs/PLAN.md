@@ -89,8 +89,9 @@ IDR，段首含 SPS/PPS（真实源实测 118/118 段对齐）——这是 ES �
 | 套件 | 数量 | 说明 |
 |------|------|------|
 | media-core 单元 | 32 | 配置/描述符/脱敏/错误分类等 |
-| media-core `tests/rtsp.rs` | 9 | 真实 gst-rtsp-server 全链 + 假服务器负路径；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
+| media-core `tests/rtsp.rs` | 10 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
+| 门控回归记录 | 11/11 | 2026-11-30 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验与多 slice 回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
 | hls-runtime 单元 | 6 | 会话/令牌/就绪检测 |
 | windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |

@@ -76,9 +76,12 @@ cargo test --workspace
    DumpType=2，DumpFolder 指向仓库外任一目录）——复现即有转储可分析。
    panic hook（exe 旁 `zapit-panic.log`，运行时生成）覆盖 Rust panic
    路径；无声退出为原生层崩溃，两者互补。
-2. **测试二进制首执行偶发堆损坏**：`STATUS_HEAP_CORRUPTION` 出现在
-   cargo 新落盘布局下测试二进制的首次执行（GStreamer 插件注册扫描阶段），
-   重跑即愈且不再复现；与 WER 诊断一并跟踪。
+2. **门控集成套件不得在单进程内整跑**：多套 gst-rtsp-server /
+   生产线程同进程交叉时，整套运行会挂死或 `STATUS_HEAP_CORRUPTION`
+   （2026-11-30 实测两形态皆有）；逐用例独立进程运行则全部稳定通过。
+   已固化为 `scripts/run_gated_tests.sh`（每用例一次 cargo 调用，
+   端口 attach 失败自动换端口重试）。模拟源的随机端口在 pick→close→bind
+   之间存在被系统抢占窗口，重试机制同时消除该偶发失败。
 3. **联调环境**：共享组播组（如 `239.61.4.176:1025`）上可能同时存在
    现网真实流——本地模拟发送端必须使用独立组播组或单播地址，否则两路
    TS 交织导致解析混乱。

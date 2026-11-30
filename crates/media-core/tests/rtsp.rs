@@ -1,7 +1,9 @@
 //! 阶段 3 集成测试：本地模拟 RTSP 服务 → media-core RTSP 生产链。
 //!
-//! 运行条件：`ZAPIT_GST_ITEST=1 cargo test -p media-core --test rtsp`
-//! （需本机 GStreamer；与 production.rs 共用门控约定）。
+//! 运行条件：`ZAPIT_GST_ITEST=1` + 本机 GStreamer；与 production.rs
+//! 共用门控约定。**请用 `scripts/run_gated_tests.sh` 运行**（逐用例
+//! 独立进程）——整套房在单进程内运行会挂死/堆损坏（见 docs/BUILD.md
+//! 已知问题 2）。新增用例时同步更新脚本的 TESTS 列表。
 //!
 //! 覆盖矩阵（PLAN.md 阶段 3）：
 //! - TCP 成功（真实 gst-rtsp-server，MP2T 工厂）→ 全链 HLS + 停止
@@ -10,6 +12,8 @@
 //! - 连接拒绝（无监听端口）
 //! - Transport 不支持（假服务器 SETUP → 461）
 //! - PLAY 成功但无 RTP（假服务器握手后静默）
+//! - 401 认证失败 → AuthFailed 分类（独立凭据输入）
+//! - 多 slice ES AU 对齐回归（x264enc sliced-threads，锁定 ad2df18）
 //! - 认证失败（假服务器始终 401）
 //!
 //! 真实 RTSP 服务测试须在获得确认后单独进行。
@@ -58,29 +62,37 @@ const H264_ES_LAUNCH: &str = "( \
     rtph264pay name=pay0 pt=96 )";
 
 /// 在本地线程启动 gst-rtsp-server，返回 (端口, 主循环句柄)。
+/// 随机端口存在被系统抢占的窗口（pick→close→bind 之间），attach 失败时
+/// 换新端口重试。
 fn spawn_rtsp_server(launch: &str) -> (u16, gstreamer::glib::MainLoop) {
     use gstreamer_rtsp_server::prelude::*;
 
-    let server = gstreamer_rtsp_server::RTSPServer::new();
-    server.set_address("127.0.0.1");
-    let mounts = server.mount_points().expect("挂载点");
-    let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
-    factory.set_launch(launch);
-    factory.set_shared(true);
-    mounts.add_factory("/stream", factory);
+    for _ in 0..10 {
+        let server = gstreamer_rtsp_server::RTSPServer::new();
+        server.set_address("127.0.0.1");
+        let mounts = server.mount_points().expect("挂载点");
+        let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
+        factory.set_launch(launch);
+        factory.set_shared(true);
+        mounts.add_factory("/stream", factory);
 
-    let port = pick_free_udp_port();
-    server.set_service(&port.to_string());
+        let port = pick_free_udp_port();
+        server.set_service(&port.to_string());
 
-    let main_loop = gstreamer::glib::MainLoop::new(None, false);
-    let ctx = main_loop.context();
-    server.attach(Some(&ctx)).expect("attach server");
-    let ml = main_loop.clone();
-    std::thread::Builder::new()
-        .name("rtsp-sim-server".into())
-        .spawn(move || ml.run())
-        .expect("启动服务线程");
-    (port, main_loop)
+        let main_loop = gstreamer::glib::MainLoop::new(None, false);
+        let ctx = main_loop.context();
+        if server.attach(Some(&ctx)).is_err() {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let ml = main_loop.clone();
+        std::thread::Builder::new()
+            .name("rtsp-sim-server".into())
+            .spawn(move || ml.run())
+            .expect("启动服务线程");
+        return (port, main_loop);
+    }
+    panic!("spawn_rtsp_server: attach 重试超时（端口持续被占）");
 }
 
 // ==================== 假 RTSP 服务器（负路径） ====================
@@ -717,4 +729,194 @@ fn rtsp_auth_failure() {
     };
     assert!(matches!(e, ProductionError::AuthFailed(_)), "分类不符: {e}");
     eprintln!("PASS: 认证失败 → AuthFailed");
+}
+
+// ==================== 回归：多 slice ES 的 AU 对齐（锁定 ad2df18 修复） ====================
+
+/// 多 slice H.264+AAC ES 工厂：x264enc sliced-threads 每帧输出 3 个 slice NAL
+/// （实测），复现真实世界多 slice 编码器特征。未修复时该形态产生
+/// mini-PES（非首 slice 无 PTS）→ mpv/ffmpeg 丢包马赛克。
+const MULTISLICE_ES_LAUNCH: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! x264enc sliced-threads=true bitrate=500000 key-int-max=25 ! \
+    rtph264pay name=pay0 pt=96 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
+
+/// 扫描单个 MPEG-TS 分片中视频 PID 的 PES 序列。
+/// 返回 (含 PTS, PTS 值, 首个 NAL 类型, VCL NAL 数)。
+/// 通过 PUSI 边界切分 PES（识别依据：PES sync + stream_id==0xE0）。
+fn scan_segment_video_pes(path: &std::path::Path) -> Vec<(bool, Option<u64>, u8, usize)> {
+    let data = std::fs::read(path).expect("读取分片");
+    let n = data.len() / 188;
+    let mut out = Vec::new();
+    let mut video_pid: Option<usize> = None;
+    let mut cur: Option<Vec<u8>> = None;
+
+    fn finalize(
+        cur: Option<Vec<u8>>,
+        out: &mut Vec<(bool, Option<u64>, u8, usize)>,
+    ) {
+        let Some(c) = cur else { return };
+        if c.len() < 14 || c[0..3] != [0, 0, 1] || c[3] != 0xE0 {
+            return;
+        }
+        let flags2 = c[7];
+        let hlen = c[8] as usize;
+        let has_pts = flags2 & 0x80 != 0;
+        let pts = if has_pts && c.len() >= 14 {
+            let b = &c[9..14];
+            Some(
+                ((((b[0] >> 1) & 7) as u64) << 30)
+                    | ((b[1] as u64) << 22)
+                    | (((b[2] >> 1) as u64) << 15)
+                    | ((b[3] as u64) << 7)
+                    | ((b[4] >> 1) as u64),
+            )
+        } else {
+            None
+        };
+        let payload = &c[9 + hlen..];
+        // 扫描 NAL（兼容 3/4 字节起始码）
+        let mut first_nal: u8 = 0;
+        let mut vcl = 0usize;
+        let mut j = 0usize;
+        while j + 4 <= payload.len() {
+            if payload[j] == 0 && payload[j + 1] == 0 && payload[j + 2] == 1 {
+                let t = payload[j + 3] & 0x1F;
+                if first_nal == 0 {
+                    first_nal = t;
+                }
+                if t == 1 || t == 5 {
+                    vcl += 1;
+                }
+                j += 3;
+            } else {
+                j += 1;
+            }
+        }
+        out.push((has_pts, pts, first_nal, vcl));
+    }
+
+    for i in 0..n {
+        let pkt = &data[i * 188..(i + 1) * 188];
+        if pkt[0] != 0x47 {
+            continue;
+        }
+        let pusi = pkt[1] & 0x40 != 0;
+        let pid = (((pkt[1] & 0x1F) as usize) << 8) | pkt[2] as usize;
+        let afc = pkt[3] & 0x20 != 0;
+        let mut off = 4usize;
+        if afc {
+            off += 1 + pkt[4] as usize;
+        }
+        if off >= 188 {
+            continue;
+        }
+        let payload = &pkt[off..];
+        if video_pid.is_none() {
+            // 识别视频 PID：首个 PES 头为 00 00 01 E0 的 PUSI 包
+            if pusi && payload.len() >= 4 && payload[0..4] == [0, 0, 1, 0xE0] {
+                video_pid = Some(pid);
+                cur = Some(payload.to_vec());
+            }
+            continue;
+        }
+        if pid != video_pid.unwrap() {
+            continue;
+        }
+        if pusi {
+            finalize(cur.take(), &mut out);
+            cur = Some(payload.to_vec());
+        } else if cur.is_some() {
+            cur.as_mut().unwrap().extend_from_slice(payload);
+        }
+    }
+    finalize(cur, &mut out);
+    out
+}
+
+/// 回归（ad2df18）：多 slice ES 源经生产管线后，输出 TS 必须满足
+/// 1) 每个视频 PES 都带 PTS（旧缺陷：非首 slice 的 PES 无 PTS）；
+/// 2) PTS 严格递增（旧缺陷：等 PTS mini-PES）；
+/// 3) 每个视频 PES 以 AUD 开头且含 VCL（AU 聚合生效的证据；
+///    未聚合时 slice 2-4 会成为无 AUD 无 PTS 的独立 PES）。
+#[test]
+fn rtsp_es_multislice_au_alignment() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_es_multislice_au_alignment（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(MULTISLICE_ES_LAUNCH);
+    let dir = std::env::temp_dir().join(format!("zapit-mslice-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut running = false;
+    let mut failed = None;
+    wait_events(&handle, deadline, |ev| match ev {
+        ProductionEvent::Running => {
+            running = true;
+            false
+        }
+        ProductionEvent::Failed(e) => {
+            failed = Some(e.clone());
+            true
+        }
+        _ => false,
+    });
+    assert!(failed.is_none(), "生产失败: {failed:?}");
+    assert!(running, "未达 Running");
+
+    // 采 ~6s 分片
+    let sample_until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < sample_until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    handle.stop();
+    handle.join();
+
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("读会话目录")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ts"))
+        .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "无输出分片");
+    eprintln!("分片数: {}", files.len());
+
+    let mut total_pes = 0usize;
+    for f in &files {
+        let pes = scan_segment_video_pes(f);
+        assert!(!pes.is_empty(), "{f:?} 未找到视频 PES");
+        let mut prev: Option<u64> = None;
+        for (k, (has_pts, pts, first_nal, vcl)) in pes.iter().enumerate() {
+            assert!(*has_pts, "{f:?} PES#{k} 无 PTS（回归：mini-PES 缺陷）");
+            let pts = pts.expect("has_pts 则必有值");
+            if let Some(p) = prev {
+                assert!(pts > p, "{f:?} PES#{k} PTS 非严格递增: {p} -> {pts}");
+            }
+            prev = Some(pts);
+            assert_eq!(
+                *first_nal, 9,
+                "{f:?} PES#{k} 未以 AUD 开头（回归：AU 未聚合，slice 散落为独立 PES）"
+            );
+            assert!(*vcl >= 1, "{f:?} PES#{k} 无 VCL NAL（非完整 AU）");
+            total_pes += 1;
+        }
+    }
+    assert!(total_pes >= 40, "视频 PES 总数过少: {total_pes}");
+    eprintln!("PASS: 多 slice ES AU 对齐（{total_pes} 个视频 PES 全部带 PTS/严格递增/AUD 开头）");
+    let _ = std::fs::remove_dir_all(&dir);
+    loop_.quit();
 }
