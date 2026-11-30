@@ -6,7 +6,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod playback;
+
+/// 简单 UTC 时间戳（panic hook 内避免依赖 chrono）。
+fn panic_timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    // 粗粒度即可：epoch 秒.毫秒（避免在 hook 内引入完整历法依赖）
+    format!("epoch={secs}.{:03}", now.subsec_millis())
+}
 
 fn main() -> eframe::Result<()> {
     // 开发运行时：build.rs 已把 GStreamer 插件复制到 exe 旁 gstreamer-plugins/。
@@ -30,6 +39,30 @@ fn main() -> eframe::Result<()> {
         )
         .with_target(true)
         .init();
+
+    // panic 兜底落盘：偶发的进程无声退出（无 tracing 日志）需要现场证据。
+    // tracing 订阅可能因 flush 时机丢失最后一条，这里直接追加到 exe 旁文件。
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!(
+            "[{}] panic: {info}\nbacktrace:\n{:?}\n",
+            panic_timestamp(),
+            std::backtrace::Backtrace::force_capture()
+        );
+        tracing::error!("{msg}");
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let path = dir.join("zapit-panic.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    use std::io::Write;
+                    let _ = f.write_all(msg.as_bytes());
+                }
+            }
+        }
+    }));
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

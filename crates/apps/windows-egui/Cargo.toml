@@ -31,3 +31,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 media-core = { path = "../../media-core" }
 hls-runtime = { path = "../../hls-runtime" }
+
+[dev-dependencies]
+# 生命周期集成测试：本地 gst-rtsp-server 模拟源与进程内 RTP 推流
+gstreamer = "0.25"
+gstreamer-rtsp-server = "0.25"
+tracing-subscriber.workspace = true

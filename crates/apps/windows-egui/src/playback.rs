@@ -115,6 +115,11 @@ impl Coordinator {
         }
     }
 
+    /// 流是否曾建立（Running/Playing）——生命周期测试的重连资格判定入口。
+    pub fn was_active(&self) -> bool {
+        self.was_active
+    }
+
     fn runtime_mut(&mut self) -> &mut HlsRuntime {
         if self.runtime.is_none() {
             self.runtime = Some(

@@ -13,7 +13,7 @@
 
 use eframe::egui;
 use hls_player::{MpvPlayer, PlayerCommand};
-use crate::playback::{Coordinator, Phase, SourceSpec};
+use windows_egui::playback::{Coordinator, Phase, SourceSpec};
 use media_core::config::TransportMode;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -151,8 +151,16 @@ impl ZapitApp {
                 .map(|url| SourceSpec::DevHls { url: url.clone() })
         };
 
+        // 源类型下拉与环境变量自动启动的源同步（此前固定 Rtp：
+        // ZAPIT_RTSP/ZAPIT_AUTOPLAY 启动时下拉仍停在 RTP，状态与实际源不一致）
+        let source_kind = match &pending_autostart {
+            Some(SourceSpec::Rtsp { .. }) => SourceKind::Rtsp,
+            Some(SourceSpec::DevHls { .. }) => SourceKind::DevHls,
+            _ => SourceKind::Rtp,
+        };
+
         Self {
-            source_kind: SourceKind::Rtp,
+            source_kind,
             rtp_url: auto_rtp.clone().unwrap_or_default(),
             rtsp_url: auto_rtsp.clone().unwrap_or_default(),
             rtsp_transport,

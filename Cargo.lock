@@ -3685,6 +3685,8 @@ dependencies = [
  "egui",
  "egui_glow",
  "glow",
+ "gstreamer",
+ "gstreamer-rtsp-server",
  "hls-player",
  "hls-runtime",
  "media-core",

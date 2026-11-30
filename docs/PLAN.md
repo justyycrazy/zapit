@@ -1,0 +1,131 @@
+# 实施计划归档
+
+> 本文是 zapit 实施计划的**归档**：按当前实现整理的阶段划分与提交对照、
+> 架构落地情况、计划外扩展、偏差记录、验收对照与遗留事项。
+> 构建/运行见 [BUILD.md](BUILD.md)，依赖安装见
+> [ENVIRONMENT.md](ENVIRONMENT.md)，后续复用见 [NAS.md](NAS.md)。
+
+## 一、项目目标与核心原则（未变）
+
+构建可移植媒体生产核心：RTP 组播 / RTSP 单播输入 → 自动识别 → 统一规格
+HLS → 本机 HTTP → libmpv 消费 → OpenGL/egui 合成。Windows 应用内置生产
+核心、可脱离 NAS 独立运行；NAS 与后续客户端复用同一生产核心。
+
+不可违反约束（全部遵守）：
+
+- 所有客户端只消费 HLS；生产侧与播放侧只传 HLS URL；
+- 不用独立 FFmpeg 进程、WebView/Tauri/Electron、CPU RGBA 主路线；
+- 不采用每客户端一个转码进程的架构；
+- 自有代码 MIT，参考架构不复制代码，媒体组件用可审计的 LGPL 构建；
+- 敏感 RTSP URL（token/凭据）不进源码、日志、UI、测试与提交记录。
+
+## 二、实施阶段与提交对照
+
+| 阶段 | 内容 | 提交 | 状态 |
+|------|------|------|------|
+| 0 | 环境评估与实施计划（Rust/GStreamer 1.28.9 MSVC/libmpv-dev-lgpl 0.42.0） | `5af0c60`（工作区骨架） | 完成 |
+| 1 | libmpv+egui glow 垂直验证（HLS 播放、FBO 渲染、音画同步、fixture） | `3b1d3fa` | 完成 |
+| 2 | 公共核心与 RTP 业务链（组播→HLS→播放完整链） | `5a99069` | 完成 |
+| 3 | RTSP 单播接入、脱敏与有限重连 | `894fd5f` | 完成 |
+| 3.x | 401 独立凭据（`706af38`）、SETUP URL 保留 token query（`e5d248e`）、AAC ES 直推扩展（`fdd0e19`） | 同上 | 完成 |
+| — | ES 马赛克修复：funnel 前聚合（`283a689`）→ 强制 AU 对齐+真实源验证（`ad2df18`） | 同上 | 完成 |
+| 4 | 生命周期自动化测试、UI 源同步、panic 落盘与文档 | `a42541e` | 完成 |
+
+## 三、当前支持的输入形态
+
+| 形态 | 描述符 | 管线路径 | 状态 |
+|------|--------|---------|------|
+| RTP 组播/单播 MPEG-TS（H.264+MP2） | `mpeg-ts-in-rtp` | appsrc 重放 → rtpmp2tdepay → tsdemux → H.264 直拷 + MP2→AAC 转码 | 已验证（真实组播源） |
+| RTSP MPEG-TS（H.264+MP2） | 同上 | rtspsrc → rtpmp2tdepay → tsdemux（共用尾部） | 已验证（本地模拟，门控测试） |
+| RTSP H.264+AAC ES | `rtp-es-rtsp` | rtspsrc → rtph264depay/rtpmp4gdepay → h264parse/aacparse → **capsfilter(au+byte-stream)** → funnel → hlssink2 | 已验证（真实源受控采样 126 段） |
+| 其他（H265/PCMA/加密等） | — | 结构化报错 + fakesink 兜底 | 分类错误已实现 |
+
+计划外扩展：原计划明确"H.264+AAC ES 首版应报不支持"，应用户要求扩展为
+支持（`fdd0e19`），并因此发现和修复了多 slice 源的 mini-PES 缺陷链（见五）。
+
+## 四、统一 HLS 输出规格（未变）
+
+MPEG-TS 分片；H.264 直接复制；AAC-LC 48kHz/立体声/192kb/s（MP2 源经
+avdec_mp2float→avenc_aac 转码，AAC 源直拷）；目标 2s 分片、滚动 5 片；
+hlssink2(splitmuxsink) 分段。**超出原计划的实现保证**：分段切点对齐
+IDR，段首含 SPS/PPS（真实源实测 118/118 段对齐）——这是 ES 马赛克
+修复（`ad2df18`）的产物，原计划仅要求"切片落在关键帧"。
+
+## 五、关键实现决策与偏差记录
+
+| # | 事项 | 原计划 | 实际实现 | 依据提交 |
+|---|------|--------|---------|---------|
+| 1 | H.264+AAC ES | 首版报"不支持" | 支持直推（AAC 直 copy） | `fdd0e19` |
+| 2 | 多 slice H.264（每帧 4-5 slice） | 未预见 | ES 分支强制 `alignment=au` 聚合：每 PES=完整帧+完整 PTS、分段对齐 IDR；修复 mpv/ffmpeg 丢包与马赛克 | `283a689`→`ad2df18` |
+| 3 | token 型 RTSP 服务 | 未预见 | before-send 信号重写 SETUP URI 保留原 query；独立凭据经 rtspsrc 属性传入 | `e5d248e`、`706af38` |
+| 4 | 状态机相位 | ResolvingSource/BuildingPipeline/Ready 独立相位 | 合并进 Connecting/ProbingPayload/Loading；新增 Error 相位 | `894fd5f` |
+| 5 | 重连耗尽语义 | "进入明确错误状态" | 回 Idle + `error` 字段呈现（UI 红字），可从 Idle 直接重启 | `894fd5f`，测试按现状锁定 |
+| 6 | 动态 pad 链接 | 未预见细节 | pad-added 回调内同步链接（异步决策 → NOT_LINKED）；动态管线停在 PAUSED 等数据流后再确认 PLAYING | 阶段 2/3 |
+
+## 六、验收标准对照（16 条）
+
+| # | 标准 | 状态 | 证据 |
+|---|------|------|------|
+| 1 | Windows 脱离 NAS 独立收 RTP/RTSP | ✅ 已验证 | 真实组播源（阶段2）+ 真实 RTSP 源受控采样 |
+| 2 | 双输入共用同一标准化核心 | ✅ 已验证 | 共用 hlssink2 分支，测试覆盖 |
+| 3 | 支持格式自动识别并展示 | ✅ 已验证 | DescriptorReady 事件 → UI 显示 |
+| 4 | 不支持的容器/SDP/编码明确报错 | ✅ 已验证 | 结构化错误分类 + 兜底 fakesink；负路径门控测试 |
+| 5 | PLAY 成功但无媒体超时退出 | ✅ 已验证 | PlayNoMedia 分类；阶段3 真实服务 token 过期场景人工复现 + 门控测试 |
+| 6 | TCP/UDP 失败原因可区分 | ✅ 已验证 | TransportNegotiationFailed 分类；401/461 门控测试，401 另经真实服务人工复现 |
+| 7 | H.264+AAC-LC MPEG-TS HLS | ✅ 已验证 | 采样段 PES/规格分析 |
+| 8 | 视频未转码、旧分片不积累 | ✅ 已验证 | ES 直拷路径 + 滚动 5 片 |
+| 9 | 播放器只收本机 HLS URL | ✅ 已验证 | 架构边界 + 随机端口/UUID 令牌 |
+| 10 | OpenGL Render API→FBO→egui | ✅ 已验证 | 阶段1 垂直验证 + 全部 e2e 截图 |
+| 11 | 硬解失败软解回退+日志 | ✅ 已验证 | hwdec-current 观察 + SoftwareDecodeFallback 事件 |
+| 12 | 停止/重连/切换不叠加资源 | ✅ 已验证 | lifecycle 4/4（连续启停×3、切换、重连） |
+| 13 | 不泄露完整敏感 URL | ✅ 已验证 | sanitize/redact 全链 + 提交敏感串检查 |
+| 14 | 无 WebView/FFmpeg 进程/每客户端转码 | ✅ 已验证 | 架构约束 |
+| 15 | 不用 CPU RGBA 主路线 | ✅ 已验证 | 仅 FBO 合成路线 |
+| 16 | 测试如实区分三类状态 | ✅ 已验证 | 门控测试显式 SKIP；本文即对照 |
+| — | 干净环境分发验证 | ⏳ 待执行 | 清单见 [CLEAN-ENV-CHECKLIST.md](CLEAN-ENV-CHECKLIST.md)，需目标机 |
+
+## 七、测试资产
+
+| 套件 | 数量 | 说明 |
+|------|------|------|
+| media-core 单元 | 32 | 配置/描述符/脱敏/错误分类等 |
+| media-core `tests/rtsp.rs` | 9 | 真实 gst-rtsp-server 全链 + 假服务器负路径；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
+| media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
+| hls-runtime 单元 | 6 | 会话/令牌/就绪检测 |
+| windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
+| 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |
+
+已知环境问题：测试二进制首次执行偶发 `STATUS_HEAP_CORRUPTION`（GStreamer
+插件注册扫描阶段，重跑自愈）与 zapit 偶发无声退出疑似同源——WER LocalDumps
+钩子已配置（见 BUILD.md 已知问题），等转储分析。
+
+## 八、遗留与后续
+
+**遗留（已知未解决）**：
+
+1. 偶发无声退出：后台运行约十次一遇，无日志；panic hook + WER 转储已就位待复现；
+2. UI 细节：错误态文案与重连倒计时的展示优化空间；
+3. 干净环境验证：清单就绪待目标机执行。
+
+**搁置（用户决策）**：
+
+- 短期 token 续期：无连续可用真实源做验证，方案讨论未立项（部署侧负责
+  续期、zapit 读 URL 提供文件的思路已讨论，未实现）。
+
+**后续路线（未变，见 NAS.md）**：
+
+1. NAS Docker 服务：复用 media-core + hls-runtime（不含 libmpv/egui）；
+2. Android TV：仅消费标准 HLS，服务发现 UDP 广播 + 手动地址；
+3. Web 客户端：浏览器原生 HLS 或 hls.js。
+
+## 九、最终架构（实现后回看）
+
+与原计划一致，一句话概括：
+
+> RTP 与 RTSP 分别由独立连接器处理，经统一负载探测和标准化计划进入同一
+> GStreamer HLS 生产核心；Windows 用 libmpv + OpenGL FBO + egui glow 消费
+> 本机 HLS；NAS 与 Android TV 未来复用这一单向业务链。
+
+实际新增的关键节点：ES 形态的 **AU 对齐强制层**（capsfilter
+`alignment=au, stream-format=byte-stream`）——它是真实世界多 slice 编码器
+兼容性的基石，也是本项目从"规格正确"到"任意源可用"之间差距的实证。

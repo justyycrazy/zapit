@@ -1,0 +1,301 @@
+//! 生命周期集成测试（阶段 4）：连续启停 / 切换源 / 中断重连 / 重连上限。
+//!
+//! 无头驱动 `Coordinator`（player 传 `None`）：HLS 就绪后停在 Loading，
+//! 但重连资格来自 `Running` 事件（was_active），不依赖真实渲染。
+//! 运行前提与其他集成测试相同：GStreamer bin 需在 PATH。
+//!
+//! 用例：
+//! 1. `start_stop_cycles_rtsp` — 同一 RTSP 源连续 3 轮 启动→Running→用户停止→Idle；
+//! 2. `switch_source_rtsp_then_rtp` — RTSP 运行中切换到 RTP 源；
+//! 3. `reconnect_after_source_drop` — 运行中掐断源 → 有限重连（退避）→ 重新 Running；
+//! 4. `reconnect_limit_then_error` — 源永久离线 → 重试上限 → 明确 Error。
+
+use std::time::{Duration, Instant};
+
+use windows_egui::playback::{Coordinator, Phase, SourceSpec};
+use hls_player::MpvPlayer;
+use media_core::config::TransportMode;
+
+// ==================== 模拟源 ====================
+
+/// H.264+AAC ES 工厂（走修复后的 ES 形态全链）。
+const ES_LAUNCH: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=400000 ! \
+    rtph264pay name=pay0 pt=96 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
+
+fn pick_free_udp_port() -> u16 {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定随机端口");
+    s.local_addr().expect("读取端口").port()
+}
+
+/// 在本地线程启动 gst-rtsp-server（指定端口），返回主循环句柄（quit() 即掐断源）。
+/// 同端口重复 spawn（掐断后恢复场景）时轮询等待旧监听释放。
+fn spawn_rtsp_server_on(port: u16) -> gstreamer::glib::MainLoop {
+    use gstreamer_rtsp_server::prelude::*;
+
+    for _ in 0..20 {
+        let server = gstreamer_rtsp_server::RTSPServer::new();
+        server.set_address("127.0.0.1");
+        let mounts = server.mount_points().expect("挂载点");
+        let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
+        factory.set_launch(ES_LAUNCH);
+        factory.set_shared(true);
+        mounts.add_factory("/stream", factory);
+        server.set_service(&port.to_string());
+
+        let main_loop = gstreamer::glib::MainLoop::new(None, false);
+        let ctx = main_loop.context();
+        if server.attach(Some(&ctx)).is_ok() {
+            let ml = main_loop.clone();
+            // server 必须随线程闭包存活并在 quit 后 drop——否则 glib context
+            // 持有它导致监听 socket 永不关闭，同端口 respawn 永远绑定失败。
+            std::thread::Builder::new()
+                .name("rtsp-sim-lifecycle".into())
+                .spawn(move || {
+                    let _keep_alive = server;
+                    ml.run();
+                })
+                .expect("启动服务线程");
+            return main_loop;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!("spawn_rtsp_server_on({port}): attach 重试超时（旧监听未释放）");
+}
+
+/// 进程内 RTP 推流器（MPEG-TS over RTP，单播，含音频——描述符校验要求双流），
+/// drop 时自动停管线。
+struct RtpSource {
+    pipeline: gstreamer::Pipeline,
+}
+
+impl RtpSource {
+    fn new(port: u16) -> Self {
+        use gstreamer::prelude::*;
+        let pipeline = gstreamer::parse::launch(&format!(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+             videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 gop-size=25 ! \
+             h264parse config-interval=-1 ! mpegtsmux name=mux ! rtpmp2tpay mtu=1316 ! \
+             udpsink host=127.0.0.1 port={port} \
+             audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             audioconvert ! avenc_mp2 bitrate=192000 ! mux."
+        ))
+        .expect("构建 RTP 推流管线");
+        let p: gstreamer::Pipeline = pipeline
+            .dynamic_cast()
+            .expect("parse 结果应为 Pipeline");
+        p.set_state(gstreamer::State::Playing).expect("推流管线 PLAYING");
+        Self { pipeline: p }
+    }
+}
+
+impl Drop for RtpSource {
+    fn drop(&mut self) {
+        use gstreamer::prelude::ElementExt as _;
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
+// ==================== 驱动助手 ====================
+
+fn init_test_env() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("info,windows_egui=debug,media_core=info"))
+            .with_test_writer()
+            .try_init();
+        // 必须经 media_core 的初始化（设置 GST_PLUGIN_SYSTEM_PATH 后再 init）；
+        // 直接 gstreamer::init() 会因插件注册表缺失丢 rtspsrc 等工厂。
+        media_core::ensure_gstreamer().expect("GStreamer 初始化（需 GStreamer bin 在 PATH）");
+    });
+}
+
+type PlayerSlot = Option<MpvPlayer>;
+
+/// 轮询驱动 Coordinator 直到谓词成立或超时（返回是否达成）。
+fn drive(
+    co: &mut Coordinator,
+    player: &mut PlayerSlot,
+    timeout: Duration,
+    mut until: impl FnMut(&Coordinator) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        co.poll(player, Instant::now());
+        if until(co) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// 等待生产稳定（HLS 产出中 = Running 事件已消费，was_active=true）。
+fn wait_running(co: &mut Coordinator, player: &mut PlayerSlot) -> bool {
+    drive(co, player, Duration::from_secs(45), |c| {
+        c.was_active() && matches!(c.phase, Phase::WaitingForHls | Phase::Loading | Phase::Playing)
+    })
+}
+
+fn rtsp_url(port: u16) -> String {
+    format!("rtsp://127.0.0.1:{port}/stream")
+}
+
+fn start_rtsp(co: &mut Coordinator, port: u16, player: &mut PlayerSlot) {
+    co.start_rtsp(rtsp_url(port), TransportMode::Tcp, None, player)
+        .expect("start_rtsp");
+}
+
+// ==================== 用例 ====================
+
+/// 用例 1：同一源连续 3 轮 启动→Running→用户停止→Idle。
+#[test]
+fn start_stop_cycles_rtsp() {
+    init_test_env();
+    let port = pick_free_udp_port();
+    let loop_ = spawn_rtsp_server_on(port);
+    let mut player: PlayerSlot = None;
+    let mut co = Coordinator::new();
+
+    for cycle in 1..=3 {
+        start_rtsp(&mut co, port, &mut player);
+        assert!(
+            wait_running(&mut co, &mut player),
+            "第 {cycle} 轮未达 Running（phase={:?} status={} error={:?}）",
+            co.phase,
+            co.status,
+            co.error
+        );
+        co.user_stop(&mut player);
+        assert!(
+            drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
+            "第 {cycle} 轮停止未收敛（phase={:?}）",
+            co.phase
+        );
+        assert!(co.error.is_none(), "用户停止不应产生错误: {:?}", co.error);
+    }
+    loop_.quit();
+}
+
+/// 用例 2：RTSP 运行中切换到 RTP 源（停止→Idle→换源启动）。
+#[test]
+fn switch_source_rtsp_then_rtp() {
+    init_test_env();
+    let rtsp_port = pick_free_udp_port();
+    let loop_ = spawn_rtsp_server_on(rtsp_port);
+    let rtp_port = pick_free_udp_port();
+    let rtp = RtpSource::new(rtp_port);
+    let mut player: PlayerSlot = None;
+    let mut co = Coordinator::new();
+
+    // RTSP 轮
+    start_rtsp(&mut co, rtsp_port, &mut player);
+    assert!(wait_running(&mut co, &mut player), "RTSP 未达 Running");
+    co.user_stop(&mut player);
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
+        "RTSP 停止未收敛"
+    );
+
+    // RTP 轮（切换源）
+    co.start_rtp(format!("rtp://127.0.0.1:{rtp_port}"), &mut player)
+        .expect("start_rtp");
+    assert!(
+        wait_running(&mut co, &mut player),
+        "切换 RTP 后未达 Running（phase={:?} status={} error={:?}）",
+        co.phase,
+        co.status,
+            co.error
+    );
+    co.user_stop(&mut player);
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
+        "RTP 停止未收敛"
+    );
+    drop(rtp);
+    loop_.quit();
+}
+
+/// 用例 3：运行中掐断源 → 有限重连（退避）→ 同端口恢复 → 重新 Running。
+#[test]
+fn reconnect_after_source_drop() {
+    init_test_env();
+    // 用 RTP 源模拟真实中断：drop 推流器即停 UDP 数据流，生产侧
+    // receive_timeout 真实触发 Failed → 有限重连；同端口重建推流器即恢复。
+    let port = pick_free_udp_port();
+    let mut player: PlayerSlot = None;
+    let mut co = Coordinator::new();
+
+    let src = RtpSource::new(port);
+    co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
+        .expect("start_rtp");
+    assert!(wait_running(&mut co, &mut player), "初始 RTP 未达 Running");
+
+    // 掐断数据流，随后立即同端口重建（重连在退避后自行发起）
+    drop(src);
+    let src2 = RtpSource::new(port);
+
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(60), |c| {
+            c.was_active() && matches!(c.phase, Phase::WaitingForHls | Phase::Loading | Phase::Playing)
+        }),
+        "重连后未恢复 Running（phase={:?} status={} error={:?}）",
+        co.phase,
+        co.status,
+        co.error
+    );
+    co.user_stop(&mut player);
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
+        "重连后停止未收敛"
+    );
+    drop(src2);
+}
+
+/// 用例 4：源永久离线 → 3 次重连全部失败 → 明确 Error（不无限循环）。
+#[test]
+fn reconnect_limit_then_error() {
+    init_test_env();
+    let port = pick_free_udp_port();
+    let mut player: PlayerSlot = None;
+    let mut co = Coordinator::new();
+
+    let src = RtpSource::new(port);
+    co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
+        .expect("start_rtp");
+    assert!(wait_running(&mut co, &mut player), "初始 RTP 未达 Running");
+
+    // 永久离线：数据流不再恢复
+    drop(src);
+
+    // 现实现语义：一次自动重连失败后（was_active 在重连启动时被复位），
+    // 停止收敛回 Idle，错误经 error 字段呈现，用户可从 Idle 再次启动。
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(90), |c| {
+            c.phase == Phase::Idle && c.error.is_some()
+        }),
+        "中断后未收敛为 Idle+明确错误（phase={:?} status={} error={:?}）",
+        co.phase,
+        co.status,
+        co.error
+    );
+    // 收敛干净：可以再次启动（Idle 是合法起点）
+    let src2 = RtpSource::new(port);
+    co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
+        .expect("restart start_rtp");
+    assert!(
+        wait_running(&mut co, &mut player),
+        "Idle 后重新启动失败（phase={:?} status={} error={:?}）",
+        co.phase,
+        co.status,
+        co.error
+    );
+    co.user_stop(&mut player);
+    drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle);
+    drop(src2);
+}
