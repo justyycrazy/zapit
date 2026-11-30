@@ -86,6 +86,11 @@ pub struct RtspSourceConfig {
     pub payload_mode: PayloadMode,
     /// PLAY 成功后等待实际 RTP 数据的超时（默认 12s）。
     pub media_timeout: Duration,
+    /// 认证用户名（经 rtspsrc user-id/user-pw 传入，不进 URL、不落日志）。
+    /// 服务器 401 时 rtspsrc 无法交互询问；VLC 可弹窗，这里需要显式提供。
+    pub user_id: Option<String>,
+    /// 认证密码。
+    pub user_pw: Option<String>,
 }
 
 impl RtspSourceConfig {
@@ -106,6 +111,8 @@ impl RtspSourceConfig {
             transport: TransportMode::Auto,
             payload_mode: PayloadMode::Auto,
             media_timeout: Duration::from_secs(12),
+            user_id: None,
+            user_pw: None,
         })
     }
 

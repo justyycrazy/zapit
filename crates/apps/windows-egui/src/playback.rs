@@ -57,10 +57,12 @@ pub enum Phase {
 pub enum SourceSpec {
     /// RTP 组播/单播（rtp://host:port）
     Rtp { url: String },
-    /// RTSP 单播（rtsp://…，含可选敏感授权参数）
+    /// RTSP 单播（rtsp://…，含可选敏感授权参数；凭据经 rtspsrc 属性传入）
     Rtsp {
         url: String,
         transport: TransportMode,
+        /// Some((user, pass))：认证凭据（不进 URL、不落日志）
+        credentials: Option<(String, String)>,
     },
     /// 开发模式：直接播放已知 HLS URL（阶段 1 保留）
     DevHls { url: String },
@@ -136,9 +138,14 @@ impl Coordinator {
         &mut self,
         url: String,
         transport: TransportMode,
+        credentials: Option<(String, String)>,
         _player: &mut Option<MpvPlayer>,
     ) -> Result<(), String> {
-        let spec = SourceSpec::Rtsp { url, transport };
+        let spec = SourceSpec::Rtsp {
+            url,
+            transport,
+            credentials,
+        };
         self.spec = Some(spec.clone());
         self.prepare_start()?;
         self.launch_production(spec)
@@ -161,9 +168,8 @@ impl Coordinator {
     fn launch_production(&mut self, spec: SourceSpec) -> Result<(), String> {
         let cfg = match &spec {
             SourceSpec::Rtp { url } => SourceConfig::from_url(url),
-            SourceSpec::Rtsp { url, transport } => SourceConfig::from_url(&{
-                // 保留原始 URL（含敏感授权参数）；Transport 单独传入配置
-                let _ = transport;
+            SourceSpec::Rtsp { url, .. } => SourceConfig::from_url(&{
+                // 保留原始 URL（含敏感授权参数）；Transport/凭据单独传入配置
                 url.clone()
             }),
             SourceSpec::DevHls { .. } => Err(ProductionError::InvalidConfig(
@@ -172,10 +178,22 @@ impl Coordinator {
         }
         .map_err(|e| e.to_string())?;
 
-        // RTSP：把 Transport 写进配置（from_url 只解析 URL）
+        // RTSP：把 Transport 与凭据写进配置（from_url 只解析 URL；
+        // 凭据经 rtspsrc user-id/user-pw 传入，不进 URL、不落日志）
         let cfg = match (&spec, cfg) {
-            (SourceSpec::Rtsp { transport, .. }, SourceConfig::Rtsp(mut rcfg)) => {
+            (
+                SourceSpec::Rtsp {
+                    transport,
+                    credentials,
+                    ..
+                },
+                SourceConfig::Rtsp(mut rcfg),
+            ) => {
                 rcfg.transport = *transport;
+                if let Some((u, p)) = credentials {
+                    rcfg.user_id = Some(u.clone());
+                    rcfg.user_pw = Some(p.clone());
+                }
                 SourceConfig::Rtsp(rcfg)
             }
             (_, other) => other,
@@ -312,8 +330,17 @@ impl Coordinator {
                             SourceSpec::Rtp { url } => {
                                 self.start_rtp(url.clone(), player)
                             }
-                            SourceSpec::Rtsp { url, transport } => {
-                                self.start_rtsp(url.clone(), *transport, player)
+                            SourceSpec::Rtsp {
+                                url,
+                                transport,
+                                credentials,
+                            } => {
+                                self.start_rtsp(
+                                    url.clone(),
+                                    *transport,
+                                    credentials.clone(),
+                                    player,
+                                )
                             }
                             SourceSpec::DevHls { .. } => Err("DevHls 不重连".into()),
                         };
@@ -325,7 +352,7 @@ impl Coordinator {
                         }
                         self.reconnect_at = None;
                     }
-                    (Some(_), Some(SourceSpec::Rtsp { url, transport })) => {
+                    (Some(_), Some(SourceSpec::Rtsp { url, .. })) => {
                         // 等待退避；展示脱敏摘要
                         self.status = format!(
                             "连接中断 — {} 后第 {}/{} 次重连 ({})",
@@ -334,7 +361,6 @@ impl Coordinator {
                             MAX_RETRIES,
                             media_core::util::sanitize_rtsp_url(url),
                         );
-                        let _ = transport;
                     }
                     (Some(_), Some(SourceSpec::Rtp { .. })) => {
                         self.status = format!(

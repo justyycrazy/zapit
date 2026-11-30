@@ -118,6 +118,14 @@ impl NormalizedPipeline {
                 rtsp.set_property("timeout", cfg.media_timeout.as_micros() as u64);
                 // 连接失败快速浮出（默认重试过多会长时间静默）
                 rtsp.set_property("retry", 2u32);
+                // 认证凭据：服务器 401 时 rtspsrc 无法交互询问（VLC 可弹窗），
+                // 经 user-id/user-pw 显式传入；不进 URL、不落日志
+                if let Some(id) = &cfg.user_id {
+                    rtsp.set_property("user-id", id.as_str());
+                }
+                if let Some(pw) = &cfg.user_pw {
+                    rtsp.set_property("user-pw", pw.as_str());
+                }
                 // 会话 keepalive 默认开启（do-rtsp-keepalive=true）
                 demux = make_element("tsdemux")?;
                 pipeline.add_many([&rtsp, &demux])?;

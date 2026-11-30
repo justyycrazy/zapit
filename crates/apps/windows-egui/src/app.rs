@@ -82,6 +82,9 @@ pub struct ZapitApp {
     rtsp_url: String,
     /// RTSP Transport 选择（Auto/Tcp/Udp）
     rtsp_transport: TransportMode,
+    /// RTSP 认证凭据（仅内存；经 rtspsrc user-id/user-pw 传入，不进 URL/日志）
+    rtsp_user: String,
+    rtsp_pass: String,
     /// 开发模式 HLS URL
     dev_hls_url: String,
     force_sw_dec: bool,
@@ -127,9 +130,18 @@ impl ZapitApp {
         let pending_autostart = if let Some(url) = &auto_rtp {
             Some(SourceSpec::Rtp { url: url.clone() })
         } else if let Some(url) = &auto_rtsp {
+            // 凭据可经 ZAPIT_RTSP_USER/ZAPIT_RTSP_PASS 提供（环境变量，不入日志）
+            let credentials = match (
+                std::env::var("ZAPIT_RTSP_USER"),
+                std::env::var("ZAPIT_RTSP_PASS"),
+            ) {
+                (Ok(u), Ok(p)) if !u.is_empty() => Some((u, p)),
+                _ => None,
+            };
             Some(SourceSpec::Rtsp {
                 url: url.clone(),
                 transport: rtsp_transport,
+                credentials,
             })
         } else {
             auto_hls
@@ -142,6 +154,8 @@ impl ZapitApp {
             rtp_url: auto_rtp.clone().unwrap_or_default(),
             rtsp_url: auto_rtsp.clone().unwrap_or_default(),
             rtsp_transport,
+            rtsp_user: String::new(),
+            rtsp_pass: String::new(),
             dev_hls_url: auto_hls.unwrap_or_default(),
             force_sw_dec,
             player: None,
@@ -176,9 +190,14 @@ impl ZapitApp {
             SourceSpec::Rtp { url } => {
                 self.coordinator.start_rtp(url.clone(), &mut self.player)
             }
-            SourceSpec::Rtsp { url, transport } => self.coordinator.start_rtsp(
+            SourceSpec::Rtsp {
+                url,
+                transport,
+                credentials,
+            } => self.coordinator.start_rtsp(
                 url.clone(),
                 *transport,
+                credentials.clone(),
                 &mut self.player,
             ),
             SourceSpec::DevHls { url } => {
@@ -272,6 +291,21 @@ impl eframe::App for ZapitApp {
                                 "UDP",
                             );
                         });
+
+                    // 认证凭据输入（仅内存；服务器 401 时 rtspsrc 无法交互询问）
+                    ui.label("用户:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rtsp_user)
+                            .hint_text("用户名（无认证可留空）")
+                            .desired_width(110.0),
+                    );
+                    ui.label("密码:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rtsp_pass)
+                            .password(true)
+                            .hint_text("密码")
+                            .desired_width(110.0),
+                    );
                 }
 
                 let idle = matches!(
@@ -301,6 +335,11 @@ impl eframe::App for ZapitApp {
                                     SourceKind::Rtsp => SourceSpec::Rtsp {
                                         url: self.rtsp_url.trim().to_string(),
                                         transport: self.rtsp_transport,
+                                        credentials: {
+                                            let u = self.rtsp_user.trim().to_string();
+                                            let p = self.rtsp_pass.clone();
+                                            (!u.is_empty()).then_some((u, p))
+                                        },
                                     },
                                     SourceKind::DevHls => SourceSpec::DevHls {
                                         url: self.dev_hls_url.trim().to_string(),
