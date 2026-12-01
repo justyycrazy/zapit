@@ -1,11 +1,11 @@
-//! 阶段 3 集成测试：本地模拟 RTSP 服务 → media-core RTSP 生产链。
+//! 集成测试：本地模拟 RTSP 服务 → media-core RTSP 生产链。
 //!
 //! 运行条件：`ZAPIT_GST_ITEST=1` + 本机 GStreamer；与 production.rs
 //! 共用门控约定。**请用 `scripts/run_gated_tests.sh` 运行**（逐用例
 //! 独立进程）——整套房在单进程内运行会挂死/堆损坏（见 docs/BUILD.md
 //! 已知问题 2）。新增用例时同步更新脚本的 TESTS 列表。
 //!
-//! 覆盖矩阵（PLAN.md 阶段 3）：
+//! 覆盖矩阵：
 //! - TCP 成功（真实 gst-rtsp-server，MP2T 工厂）→ 全链 HLS + 停止
 //! - Auto 成功（同服务器，默认协商）
 //! - SDP/编码不支持（真实服务器 H.264 ES 工厂 → 明确报错）
@@ -582,7 +582,7 @@ fn rtsp_h264_es_reported_unsupported() {
         panic!("视频-only ES 未报错（60s 超时）");
     };
     // ES 支持扩展后：H264 视频 pad 正常接入（es_video），但音频永不出现 →
-    // 超时诊断路径 MissingStreams（视频-only 不在首版支持组合内）
+    // 超时诊断路径 MissingStreams
     assert!(
         matches!(
             e,

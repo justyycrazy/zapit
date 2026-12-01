@@ -1,11 +1,11 @@
-//! 源连接器抽象（PLAN.md §5 第一层）+ 生产流程控制。
+//! 源连接器抽象 + 生产流程控制。
 //!
 //! 职责划分：
 //! - `SourceConnector`：怎样获取媒体（加入组播/建立 RTSP 会话…）；
 //! - `PayloadProber`：媒体是什么格式；
 //! - `plan_for(descriptor)`：怎样标准化为统一 HLS。
 //!
-//! 阶段 2 实现 RtpConnector（`rtp.rs`）；阶段 3 增加 RtspConnector。
+//! 实现：RtpConnector（`rtp.rs`）、RtspConnector（`rtsp.rs`）。
 //!
 //! 线程模型：单一生产线程（连接/探测/推送/总线轮询），pad-added 回调
 //! 仅经 channel 转交线程处理；Stop 经 AtomicBool 生效，管线拆除带超时。
@@ -215,7 +215,7 @@ fn run_rtp_production(
 
 /// RTSP 单播生产：rtspsrc 会话 → tsdemux → 标准化（与 RTP 共同尾部）。
 ///
-/// 事件映射（PLAN.md §8）：Connecting → Negotiating（DESCRIBE/SETUP/PLAY）
+/// 事件映射：Connecting → Negotiating（DESCRIBE/SETUP/PLAY）
 /// → WaitingForMedia（PLAY 已发，等待 RTP）→ DescriptorReady → Running。
 /// PLAY 成功不视为媒体就绪：无数据经 rtspsrc timeout 与本地兜底双保险。
 fn run_rtsp_production(

@@ -1,4 +1,4 @@
-//! RTSP 连接器（阶段 3）：rtspsrc 会话管理、Transport、错误分类。
+//! RTSP 连接器：rtspsrc 会话管理、Transport、错误分类。
 //!
 //! 会话协商由管线内的 rtspsrc 完成（见 pipeline.rs PipelineSource::Rtsp）；
 //! 本模块职责：

@@ -1,4 +1,4 @@
-//! 源配置模型（PLAN.md §4；阶段 3 覆盖 RTP + RTSP）。
+//! 源配置模型（RTP + RTSP）。
 //!
 //! RTSP URL 可能含账号/会话授权参数：内存中保留服务器要求的原始 URL
 //! （不重排/删除/重编码查询参数）；展示与日志一律经 `util::sanitize_rtsp_url` 脱敏。
@@ -16,7 +16,7 @@ pub enum PayloadMode {
     RtpMpegTs,
 }
 
-/// RTSP Transport 配置（PLAN.md：Auto/Tcp/Udp 三种）。
+/// RTSP Transport 配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportMode {
     /// rtspsrc 默认：TCP 与 UDP 均可，由服务器协商。

@@ -1,4 +1,4 @@
-//! GStreamer 标准化生产管线（阶段 3 计划：H264CopyMp2ToAac；RTP 与 RTSP 两种源头）。
+//! GStreamer 标准化生产管线（H264CopyMp2ToAac；RTP 与 RTSP 两种源头）。
 //!
 //! 拓扑（共同尾部）：
 //! ```text
@@ -10,11 +10,11 @@
 //!                                    │                                      hlssink2
 //! ```
 //! - 视频直拷（不解码），MP2 解码后重编码为 AAC-LC（48k/立体声/192k）；
-//! - tsdemux 动态 pad caps 是编码的最终验证（PLAN.md §5）；
+//! - tsdemux 动态 pad caps 是编码的最终验证；
 //! - rtspsrc 负责 DESCRIBE/SETUP/PLAY、SDP、Transport、Session/Keepalive；
 //!   拆除时 set_state(NULL) 触发 TEARDOWN；
 //! - RTSP 源头输出 video/mpegts（MP2T over RTP，rtspsrc 内部解负载）；
-//!   若 SDP/负载为 H.264 ES 直推 → 明确报错（首版不支持）；
+//!   若 SDP/负载为 H.264 ES 直推 → 明确报错；
 //! - 不向其他模块泄漏 GStreamer 对象。
 
 use std::path::Path;
@@ -428,7 +428,7 @@ impl NormalizedPipeline {
                             ));
                         } else {
                             state.error = Some(ProductionError::UnsupportedContainer(
-                                format!("RTP 负载 encoding-name={other}（首版不支持）"),
+                                format!("RTP 负载 encoding-name={other}"),
                             ));
                         }
                         sink_to_fakesink(&pad_sinks, &pad, &caps_name);
@@ -543,7 +543,7 @@ impl NormalizedPipeline {
                     let mpegversion = structure.get::<i32>("mpegversion").unwrap_or(1);
                     if mpegversion != 1 {
                         state.error = Some(ProductionError::UnsupportedAudioCodec(format!(
-                            "audio/mpeg mpegversion={mpegversion}（首版仅支持 MP2）"
+                            "audio/mpeg mpegversion={mpegversion}"
                         )));
                         return;
                     }

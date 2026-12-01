@@ -1,4 +1,4 @@
-//! media-core 错误分类（PLAN.md §6 错误清单；阶段 3 补齐 RTSP 分类）。
+//! media-core 错误分类。
 //!
 //! 错误可能携带 rtspsrc 调试文本（含 URL）：出站前一律经 `redacted()` 脱敏。
 

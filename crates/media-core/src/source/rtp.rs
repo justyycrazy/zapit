@@ -194,7 +194,7 @@ fn join_multicast(socket: &UdpSocket, cfg: &RtpSourceConfig) -> Result<(), Produ
         std::net::IpAddr::V4(v4) => v4,
         std::net::IpAddr::V6(_) => {
             return Err(ProductionError::InvalidConfig(
-                "阶段 2 组播仅支持 IPv4（IPv6 属后续扩展）".into(),
+                "组播仅支持 IPv4（IPv6 属后续扩展）".into(),
             ));
         }
     };

@@ -1,4 +1,4 @@
-//! 阶段 2 集成测试：本机 GStreamer 模拟 RTP/MPEG-TS 源 → media-core 全链。
+//! 集成测试：本机 GStreamer 模拟 RTP/MPEG-TS 源 → media-core 全链。
 //!
 //! 运行条件：本机安装 GStreamer（gst-launch-1.0 可用）且设置环境变量
 //! `ZAPIT_GST_ITEST=1`。未设置时测试显式跳过（不虚报通过）。

@@ -1,16 +1,16 @@
 //! 播放会话协调器：media-core 生产流程 + hls-runtime 会话 + libmpv 播放的
 //! 应用层粘合（仅 UI 线程访问；媒体事件经通道轮询）。
 //!
-//! 状态机（PLAN.md §8）：
+//! 状态机：
 //! Idle → Connecting →（RTSP: Negotiating）→ WaitingForMedia → ProbingPayload
 //!   → WaitingForHls →（HLS 就绪）→ Loading → Playing →（停止）→ Stopping → Idle
 //!   播放中断 → Reconnecting（有限次数带退避）→ Connecting/…或 Error
 //!   活动会话中 request_play → Stopping → 清理旧会话 → 最后请求的新会话
 //!
-//! 停止顺序（PLAN.md §12）：停播放器 → 停生产管线（RTP 离开组播 /
+//! 停止顺序：停播放器 → 停生产管线（RTP 离开组播 /
 //! RTSP TEARDOWN）→ 关 HLS 会话（删分片与目录）→ Idle。
 //!
-//! 重连（PLAN.md §10，保守策略）：
+//! 重连（保守策略）：
 //! - 仅当流曾建立（Running/Playing）后中断才自动重连，上限 MAX_RETRIES 次；
 //! - 每次重连为全新生产会话与全新 HLS 会话（旧行为不续写）；
 //! - 达到上限进入明确错误状态；用户可随时停止取消重连。
@@ -64,7 +64,7 @@ pub enum SourceSpec {
         /// Some((user, pass))：认证凭据（不进 URL、不落日志）
         credentials: Option<(String, String)>,
     },
-    /// 开发模式：直接播放已知 HLS URL（阶段 1 保留）
+    /// 开发模式：直接播放已知 HLS URL。
     DevHls { url: String },
 }
 

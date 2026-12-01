@@ -1,6 +1,6 @@
 //! hls-player：libmpv HLS 播放器与 OpenGL 渲染集成。
 //!
-//! 约束（PLAN.md §7）：
+//! 约束：
 //! - 对上只接受 HLS URL（字符串），不接触 RTP/RTSP/GStreamer 对象；
 //! - 视频渲染走 libmpv OpenGL Render API → 应用自有 FBO → 调用方合成；
 //! - `RenderContext` 为 `!Send`：创建与渲染必须都在 GL 上下文所在线程（UI 线程）；

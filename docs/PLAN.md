@@ -29,14 +29,15 @@ HLS → 本机 HTTP → libmpv 消费 → OpenGL/egui 合成。Windows 应用内
 | 3 | RTSP 单播接入、脱敏与有限重连 | `894fd5f` | 完成 |
 | 3.x | 401 独立凭据（`706af38`）、SETUP URL 保留 token query（`e5d248e`）、AAC ES 直推扩展（`fdd0e19`） | 同上 | 完成 |
 | — | ES 马赛克修复：funnel 前聚合（`283a689`）→ 强制 AU 对齐+真实源验证（`ad2df18`） | 同上 | 完成 |
-| 4 | 生命周期自动化测试、UI 源同步、panic 落盘与文档 | `a42541e` | 完成 |
+| 4 | 生命周期自动化测试、UI 源同步、panic 落盘与文档 | `8c9d9e7` | 完成 |
+| 4.x | 门控回归逐进程固化与多 slice AU 回归用例（`68294d6`）、gstpython.dll 剔除与插件白名单分发（`7f44f68`）、IPTV 频道列表与深海冷机界面（`45c2c41`） | 同上 | 完成 |
 
 ## 三、当前支持的输入形态
 
 | 形态 | 描述符 | 管线路径 | 状态 |
 |------|--------|---------|------|
 | RTP 组播/单播 MPEG-TS（H.264+MP2） | `mpeg-ts-in-rtp` | appsrc 重放 → rtpmp2tdepay → tsdemux → H.264 直拷 + MP2→AAC 转码 | 已验证（真实组播源） |
-| RTSP MPEG-TS（H.264+MP2） | 同上 | rtspsrc → rtpmp2tdepay → tsdemux（共用尾部） | 已验证（本地模拟，门控测试） |
+| RTSP MPEG-TS（H.264+MP2） | 同上 | rtspsrc（内部解负载）→ tsdemux（共用尾部） | 已验证（本地模拟，门控测试） |
 | RTSP H.264+AAC ES | `rtp-es-rtsp` | rtspsrc → rtph264depay/rtpmp4gdepay → h264parse/aacparse → **capsfilter(au+byte-stream)** → funnel → hlssink2 | 已验证（真实源受控采样 126 段） |
 | 其他（H265/PCMA/加密等） | — | 结构化报错 + fakesink 兜底 | 分类错误已实现 |
 

@@ -1,7 +1,7 @@
 //! RTP/MPEG-TS 探测器：
 //! 1) 校验 RTP 头（V=2、CC 合法、长度自洽），提取 payload；
 //! 2) 跨包累积 payload，扫描 MPEG-TS 结构（0x47 + 188 字节对齐 + ≥4 连续包）；
-//! 3) 只凭单个 0x47 不认定 TS（PLAN.md §5）。
+//! 3) 只凭单个 0x47 不认定 TS。
 
 use super::{PayloadProber, ProbeOutcome};
 use crate::ProductionError;

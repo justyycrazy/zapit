@@ -1,4 +1,4 @@
-//! 负载探测器：静态注册表 + trait（PLAN.md §5，首版仅 RTP/MPEG-TS 一条）。
+//! 负载探测器：静态注册表 + trait（仅 RTP/MPEG-TS）。
 //!
 //! 职责：仅判断"传输层与容器形态"（RTP 头合法 + MPEG-TS 188 字节结构）；
 //! 音视频编码的最终验证交给 tsdemux 动态 pad caps（见 pipeline.rs）。
@@ -27,7 +27,7 @@ pub trait PayloadProber: Send {
     fn observe(&mut self, packet: &[u8]) -> ProbeOutcome;
 }
 
-/// 构造默认探测器链（静态注册表；阶段 3 增加 RTSP 探测器时在此扩展）。
+/// 构造默认探测器链（静态注册表；新格式在此扩展）。
 pub fn default_prober_chain() -> Vec<Box<dyn PayloadProber>> {
     vec![Box::new(RtpMpegTsProber::new())]
 }

@@ -1,6 +1,6 @@
 //! 本机 HTTP 服务：仅监听 127.0.0.1 随机端口，按令牌路径提供会话文件。
 //!
-//! 约束（PLAN.md §9）：
+//! 约束：
 //! - 只接受 GET；令牌不存在 / 路径穿越 / 文件缺失 → 一律 404（不区分原因）；
 //! - Content-Type：m3u8 → application/vnd.apple.mpegurl，ts → video/mp2t；
 //! - 停机：置停标志 + unblock 唤醒，线程在 recv_timeout 周期内退出，不泄漏。

@@ -1,6 +1,6 @@
 //! zapit Windows 应用入口。
 //!
-//! 阶段 2 完整业务链：RTP/RTSP 源 → media-core 标准化 HLS →
+//! 完整业务链：RTP/RTSP 源 → media-core 标准化 HLS →
 //! hls-runtime 本机 HTTP → libmpv（只接收 HLS URL）→ OpenGL/egui 合成。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]

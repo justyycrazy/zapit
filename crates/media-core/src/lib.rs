@@ -1,11 +1,11 @@
 //! media-core：RTP/RTSP 源接入、负载探测与标准化 HLS 生产核心。
 //!
-//! 职责边界（PLAN.md §11）：
+//! 职责边界：
 //! - 本 crate 不依赖 egui / eframe / libmpv；
 //! - 对外只暴露稳定应用层接口（SourceConfig → 事件流 → HLS 文件产出），
 //!   不泄漏 GStreamer 对象、RTP socket 或原始帧。
 //!
-//! 数据流（PLAN.md §四）：
+//! 数据流：
 //! SourceConfig → RtpConnector（组播加入/接收/预探测缓存）
 //!   → PayloadProber（RTP 头 + MPEG-TS 结构）
 //!   → 标准化管线（appsrc 重放 → rtpmp2tdepay → tsdemux caps 验证编码
