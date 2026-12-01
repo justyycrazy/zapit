@@ -1,4 +1,4 @@
-//! 生命周期集成测试（阶段 4）：连续启停 / 切换源 / 中断重连 / 重连上限。
+//! 生命周期集成测试（阶段 4）：连续启停 / 最后请求换台 / 中断重连 / 重连上限。
 //!
 //! 无头驱动 `Coordinator`（player 传 `None`）：HLS 就绪后停在 Loading，
 //! 但重连资格来自 `Running` 事件（was_active），不依赖真实渲染。
@@ -6,15 +6,15 @@
 //!
 //! 用例：
 //! 1. `start_stop_cycles_rtsp` — 同一 RTSP 源连续 3 轮 启动→Running→用户停止→Idle；
-//! 2. `switch_source_rtsp_then_rtp` — RTSP 运行中切换到 RTP 源；
+//! 2. `switch_source_rtsp_then_latest_rtp` — RTSP 运行中直接换台，B→C 仅启动 C，停止取消待切换；
 //! 3. `reconnect_after_source_drop` — 运行中掐断源 → 有限重连（退避）→ 重新 Running；
 //! 4. `reconnect_limit_then_error` — 源永久离线 → 重试上限 → 明确 Error。
 
 use std::time::{Duration, Instant};
 
-use windows_egui::playback::{Coordinator, Phase, SourceSpec};
 use hls_player::MpvPlayer;
 use media_core::config::TransportMode;
+use windows_egui::playback::{Coordinator, Phase, SourceSpec};
 
 // ==================== 模拟源 ====================
 
@@ -84,10 +84,9 @@ impl RtpSource {
              audioconvert ! avenc_mp2 bitrate=192000 ! mux."
         ))
         .expect("构建 RTP 推流管线");
-        let p: gstreamer::Pipeline = pipeline
-            .dynamic_cast()
-            .expect("parse 结果应为 Pipeline");
-        p.set_state(gstreamer::State::Playing).expect("推流管线 PLAYING");
+        let p: gstreamer::Pipeline = pipeline.dynamic_cast().expect("parse 结果应为 Pipeline");
+        p.set_state(gstreamer::State::Playing)
+            .expect("推流管线 PLAYING");
         Self { pipeline: p }
     }
 }
@@ -106,7 +105,9 @@ fn init_test_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("info,windows_egui=debug,media_core=info"))
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "info,windows_egui=debug,media_core=info",
+            ))
             .with_test_writer()
             .try_init();
         // 防护：避免扫描系统全量插件目录——其中残缺的 gstpython.dll 在
@@ -117,9 +118,7 @@ fn init_test_env() {
             let targeted = manifest
                 .join("../../../target/debug/gstreamer-plugins")
                 .canonicalize()
-                .unwrap_or_else(|_| {
-                    manifest.join("../../../target/debug/gstreamer-plugins")
-                });
+                .unwrap_or_else(|_| manifest.join("../../../target/debug/gstreamer-plugins"));
             if targeted.is_dir() {
                 // SAFETY：测试初始化早期、GStreamer 初始化前；单次写入。
                 unsafe {
@@ -175,7 +174,11 @@ fn drive(
 /// 等待生产稳定（HLS 产出中 = Running 事件已消费，was_active=true）。
 fn wait_running(co: &mut Coordinator, player: &mut PlayerSlot) -> bool {
     drive(co, player, Duration::from_secs(45), |c| {
-        c.was_active() && matches!(c.phase, Phase::WaitingForHls | Phase::Loading | Phase::Playing)
+        c.was_active()
+            && matches!(
+                c.phase,
+                Phase::WaitingForHls | Phase::Loading | Phase::Playing
+            )
     })
 }
 
@@ -210,7 +213,8 @@ fn start_stop_cycles_rtsp() {
         );
         co.user_stop(&mut player);
         assert!(
-            drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
+            drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase
+                == Phase::Idle),
             "第 {cycle} 轮停止未收敛（phase={:?}）",
             co.phase
         );
@@ -219,42 +223,77 @@ fn start_stop_cycles_rtsp() {
     loop_.quit();
 }
 
-/// 用例 2：RTSP 运行中切换到 RTP 源（停止→Idle→换源启动）。
+/// 用例 2：RTSP 运行中直接换台，快速请求 B→C 后仅启动 C；手动停止取消待切换。
 #[test]
-fn switch_source_rtsp_then_rtp() {
+fn switch_source_rtsp_then_latest_rtp() {
     init_test_env();
     let rtsp_port = pick_free_udp_port();
     let loop_ = spawn_rtsp_server_on(rtsp_port);
-    let rtp_port = pick_free_udp_port();
-    let rtp = RtpSource::new(rtp_port);
+    let rtp_b_port = pick_free_udp_port();
+    let rtp_c_port = pick_free_udp_port();
+    let rtp_b_url = format!("rtp://127.0.0.1:{rtp_b_port}");
+    let rtp_c_url = format!("rtp://127.0.0.1:{rtp_c_port}");
+    let rtp_b = RtpSource::new(rtp_b_port);
+    let rtp_c = RtpSource::new(rtp_c_port);
     let mut player: PlayerSlot = None;
     let mut co = Coordinator::new();
 
-    // RTSP 轮
     start_rtsp(&mut co, rtsp_port, &mut player);
     assert!(wait_running(&mut co, &mut player), "RTSP 未达 Running");
-    co.user_stop(&mut player);
-    assert!(
-        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
-        "RTSP 停止未收敛"
-    );
 
-    // RTP 轮（切换源）
-    co.start_rtp(format!("rtp://127.0.0.1:{rtp_port}"), &mut player)
-        .expect("start_rtp");
+    co.request_play(
+        SourceSpec::Rtp {
+            url: rtp_b_url.clone(),
+        },
+        &mut player,
+    )
+    .expect("请求切换 RTP B");
+    assert!(co.has_pending_play());
+    co.request_play(
+        SourceSpec::Rtp {
+            url: rtp_c_url.clone(),
+        },
+        &mut player,
+    )
+    .expect("最后一次请求切换 RTP C");
+
     assert!(
-        wait_running(&mut co, &mut player),
-        "切换 RTP 后未达 Running（phase={:?} status={} error={:?}）",
+        drive(&mut co, &mut player, Duration::from_secs(45), |c| {
+            c.was_active()
+                && matches!(
+                    c.phase,
+                    Phase::WaitingForHls | Phase::Loading | Phase::Playing
+                )
+                && matches!(
+                    c.current_spec(),
+                    Some(SourceSpec::Rtp { url }) if url == &rtp_c_url
+                )
+        }),
+        "快速换台后未仅启动最后的 RTP C（phase={:?} status={} error={:?}）",
         co.phase,
         co.status,
-            co.error
+        co.error
     );
+    assert!(!co.has_pending_play());
+
+    co.request_play(SourceSpec::Rtp { url: rtp_b_url }, &mut player)
+        .expect("请求下一次切换");
     co.user_stop(&mut player);
+    assert!(!co.has_pending_play(), "手动停止应取消待切换");
     assert!(
-        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
-        "RTP 停止未收敛"
+        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase
+            == Phase::Idle),
+        "手动停止未收敛"
     );
-    drop(rtp);
+    assert!(
+        matches!(
+            co.current_spec(),
+            Some(SourceSpec::Rtp { url }) if url == &rtp_c_url
+        ),
+        "手动停止后不应启动已取消的 RTP B"
+    );
+    drop(rtp_b);
+    drop(rtp_c);
     loop_.quit();
 }
 
@@ -279,7 +318,11 @@ fn reconnect_after_source_drop() {
 
     assert!(
         drive(&mut co, &mut player, Duration::from_secs(60), |c| {
-            c.was_active() && matches!(c.phase, Phase::WaitingForHls | Phase::Loading | Phase::Playing)
+            c.was_active()
+                && matches!(
+                    c.phase,
+                    Phase::WaitingForHls | Phase::Loading | Phase::Playing
+                )
         }),
         "重连后未恢复 Running（phase={:?} status={} error={:?}）",
         co.phase,
@@ -288,7 +331,8 @@ fn reconnect_after_source_drop() {
     );
     co.user_stop(&mut player);
     assert!(
-        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle),
+        drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase
+            == Phase::Idle),
         "重连后停止未收敛"
     );
     drop(src2);
@@ -333,6 +377,8 @@ fn reconnect_limit_then_error() {
         co.error
     );
     co.user_stop(&mut player);
-    drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase == Phase::Idle);
+    drive(&mut co, &mut player, Duration::from_secs(15), |c| {
+        c.phase == Phase::Idle
+    });
     drop(src2);
 }

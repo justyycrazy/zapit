@@ -22,6 +22,9 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 egui = "0.37"
 egui_glow = "0.37"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 # 必须与 egui_glow 0.37 的 glow 版本一致（Cargo.lock 中为 0.17.0），
 # 否则 PaintCallback 内的 &glow::Context 类型不匹配。
 glow = "0.17"

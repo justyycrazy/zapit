@@ -6,6 +6,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod sonar;
+mod theme;
 
 /// 简单 UTC 时间戳（panic hook 内避免依赖 chrono）。
 fn panic_timestamp() -> String {
@@ -66,14 +68,15 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("zapit")
+            .with_title("Zapit")
+            .with_app_id("zapit")
             .with_inner_size([1150.0, 760.0])
             .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "zapit",
+        "Zapit",
         native_options,
         Box::new(|cc| Ok(Box::new(app::ZapitApp::new(cc)))),
     )

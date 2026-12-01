@@ -5,6 +5,7 @@
 //! Idle → Connecting →（RTSP: Negotiating）→ WaitingForMedia → ProbingPayload
 //!   → WaitingForHls →（HLS 就绪）→ Loading → Playing →（停止）→ Stopping → Idle
 //!   播放中断 → Reconnecting（有限次数带退避）→ Connecting/…或 Error
+//!   活动会话中 request_play → Stopping → 清理旧会话 → 最后请求的新会话
 //!
 //! 停止顺序（PLAN.md §12）：停播放器 → 停生产管线（RTP 离开组播 /
 //! RTSP TEARDOWN）→ 关 HLS 会话（删分片与目录）→ Idle。
@@ -16,7 +17,6 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use hls_player::{MpvPlayer, PlayerCommand, PlayerEvent};
 use hls_runtime::HlsRuntime;
 use media_core::config::TransportMode;
@@ -77,6 +77,8 @@ pub struct Coordinator {
 
     /// 当前源请求（重连复用；URL 原样保留，展示经 media-core 脱敏）
     spec: Option<SourceSpec>,
+    /// 换台目标：旧会话收敛后只启动最后一次请求。
+    pending_start: Option<SourceSpec>,
     /// 已执行的自动重连次数
     retry: u32,
     /// 流是否曾建立（Running/Playing）——重连资格判定
@@ -91,6 +93,7 @@ pub struct Coordinator {
     pending_player_load: Option<String>,
     waiting_hls_since: Option<Instant>,
     stopping_since: Option<Instant>,
+    stop_timeout_notified: bool,
     last_readiness_poll: Instant,
 }
 
@@ -102,6 +105,7 @@ impl Coordinator {
             production: None,
             finished: None,
             spec: None,
+            pending_start: None,
             retry: 0,
             was_active: false,
             reconnect_at: None,
@@ -111,6 +115,7 @@ impl Coordinator {
             pending_player_load: None,
             waiting_hls_since: None,
             stopping_since: None,
+            stop_timeout_notified: false,
             last_readiness_poll: Instant::now() - READINESS_TICK,
         }
     }
@@ -118,6 +123,54 @@ impl Coordinator {
     /// 流是否曾建立（Running/Playing）——生命周期测试的重连资格判定入口。
     pub fn was_active(&self) -> bool {
         self.was_active
+    }
+
+    pub fn current_spec(&self) -> Option<&SourceSpec> {
+        self.spec.as_ref()
+    }
+
+    pub fn has_pending_play(&self) -> bool {
+        self.pending_start.is_some()
+    }
+
+    /// 从空闲状态启动任意受支持的源。
+    pub fn start_spec(
+        &mut self,
+        spec: SourceSpec,
+        player: &mut Option<MpvPlayer>,
+    ) -> Result<(), String> {
+        match spec {
+            SourceSpec::Rtp { url } => self.start_rtp(url, player),
+            SourceSpec::Rtsp {
+                url,
+                transport,
+                credentials,
+            } => self.start_rtsp(url, transport, credentials, player),
+            SourceSpec::DevHls { url } => self.start_dev_hls(url, player),
+        }
+    }
+
+    /// 请求播放；活动会话先完整停止，收敛后仅启动最后一次请求。
+    pub fn request_play(
+        &mut self,
+        spec: SourceSpec,
+        player: &mut Option<MpvPlayer>,
+    ) -> Result<(), String> {
+        if matches!(self.phase, Phase::Idle | Phase::Error) {
+            self.pending_start = None;
+            return self.start_spec(spec, player);
+        }
+
+        self.pending_start = Some(spec);
+        self.retry = MAX_RETRIES;
+        self.reconnect_at = None;
+        self.was_active = false;
+        if self.phase != Phase::Stopping {
+            self.begin_stop(player, "");
+        }
+        self.error = None;
+        self.status = "切换频道…".into();
+        Ok(())
     }
 
     fn runtime_mut(&mut self) -> &mut HlsRuntime {
@@ -131,7 +184,11 @@ impl Coordinator {
     }
 
     /// 启动 RTP 生产会话（要求 Idle/Error；播放器由调用方先就绪）。
-    pub fn start_rtp(&mut self, url: String, _player: &mut Option<MpvPlayer>) -> Result<(), String> {
+    pub fn start_rtp(
+        &mut self,
+        url: String,
+        _player: &mut Option<MpvPlayer>,
+    ) -> Result<(), String> {
         let spec = SourceSpec::Rtp { url };
         self.spec = Some(spec.clone());
         self.prepare_start()?;
@@ -157,7 +214,11 @@ impl Coordinator {
     }
 
     /// 开发模式：直接播放已知 HLS URL（不经生产核心）。
-    pub fn start_dev_hls(&mut self, url: String, _player: &mut Option<MpvPlayer>) -> Result<(), String> {
+    pub fn start_dev_hls(
+        &mut self,
+        url: String,
+        _player: &mut Option<MpvPlayer>,
+    ) -> Result<(), String> {
         self.prepare_start()?;
         self.spec = Some(SourceSpec::DevHls { url: url.clone() });
         self.was_active = false;
@@ -177,9 +238,9 @@ impl Coordinator {
                 // 保留原始 URL（含敏感授权参数）；Transport/凭据单独传入配置
                 url.clone()
             }),
-            SourceSpec::DevHls { .. } => Err(ProductionError::InvalidConfig(
-                "DevHls 不经生产核心".into(),
-            )),
+            SourceSpec::DevHls { .. } => {
+                Err(ProductionError::InvalidConfig("DevHls 不经生产核心".into()))
+            }
         }
         .map_err(|e| e.to_string())?;
 
@@ -213,8 +274,7 @@ impl Coordinator {
             segment_pattern: session.segment_pattern.clone(),
             spec: media_core::HlsOutputSpec::default(),
         };
-        let production =
-            media_core::start_production(cfg, target).map_err(|e| e.to_string())?;
+        let production = media_core::start_production(cfg, target).map_err(|e| e.to_string())?;
         self.session = Some(session);
         self.production = Some(production);
         self.phase = Phase::Connecting;
@@ -227,6 +287,7 @@ impl Coordinator {
             return Err("当前状态不可开始播放".into());
         }
         self.error = None;
+        self.pending_start = None;
         self.was_active = false;
         self.retry = 0;
         self.reconnect_at = None;
@@ -269,10 +330,8 @@ impl Coordinator {
         }
 
         // ---- 播放器事件（先收集后处理，避免借用冲突）----
-        let player_events: Vec<PlayerEvent> = player
-            .as_mut()
-            .map(|p| p.poll_events())
-            .unwrap_or_default();
+        let player_events: Vec<PlayerEvent> =
+            player.as_mut().map(|p| p.poll_events()).unwrap_or_default();
         let render_err = player.as_mut().and_then(|p| p.take_render_error());
         for ev in player_events {
             match ev {
@@ -332,21 +391,17 @@ impl Coordinator {
                         self.phase = Phase::Idle;
                         self.error = None;
                         let r = match spec {
-                            SourceSpec::Rtp { url } => {
-                                self.start_rtp(url.clone(), player)
-                            }
+                            SourceSpec::Rtp { url } => self.start_rtp(url.clone(), player),
                             SourceSpec::Rtsp {
                                 url,
                                 transport,
                                 credentials,
-                            } => {
-                                self.start_rtsp(
-                                    url.clone(),
-                                    *transport,
-                                    credentials.clone(),
-                                    player,
-                                )
-                            }
+                            } => self.start_rtsp(
+                                url.clone(),
+                                *transport,
+                                credentials.clone(),
+                                player,
+                            ),
                             SourceSpec::DevHls { .. } => Err("DevHls 不重连".into()),
                         };
                         if r.is_ok() {
@@ -388,20 +443,17 @@ impl Coordinator {
         if self.phase == Phase::Stopping {
             match self.stopping_since {
                 Some(started) if now.duration_since(started) > STOP_TIMEOUT => {
-                    tracing::warn!("停止收敛超时 (10s)，强制回 Idle");
-                    self.cleanup_session();
-                    self.phase = Phase::Idle;
-                    self.status = "已停止".into();
-                    self.stopping_since = None;
+                    if self.production.is_none() {
+                        self.finish_stop(player);
+                    } else if !self.stop_timeout_notified {
+                        tracing::warn!("停止收敛超时 (10s)，继续等待生产线程退出");
+                        self.status = "旧源停止耗时较长，等待资源释放…".into();
+                        self.stop_timeout_notified = true;
+                    }
                 }
                 Some(_) => {
                     if self.production.is_none() {
-                        self.cleanup_session();
-                        self.phase = Phase::Idle;
-                        if self.error.is_none() && self.status.is_empty() {
-                            self.status = "已停止".into();
-                        }
-                        self.stopping_since = None;
+                        self.finish_stop(player);
                     }
                 }
                 None => {
@@ -411,7 +463,27 @@ impl Coordinator {
         }
     }
 
+    fn finish_stop(&mut self, player: &mut Option<MpvPlayer>) {
+        self.cleanup_session();
+        self.phase = Phase::Idle;
+        self.stopping_since = None;
+        self.stop_timeout_notified = false;
+        if let Some(spec) = self.pending_start.take() {
+            self.error = None;
+            if let Err(e) = self.start_spec(spec, player) {
+                self.fail(&format!("切换启动失败: {e}"));
+            }
+        } else if self.error.is_none() {
+            self.status = "已停止".into();
+        }
+    }
+
     fn on_production_event(&mut self, ev: ProductionEvent) {
+        if self.phase == Phase::Stopping
+            && !matches!(&ev, ProductionEvent::Stopped | ProductionEvent::Failed(_))
+        {
+            return;
+        }
         match ev {
             ProductionEvent::Connecting => {
                 self.phase = Phase::Connecting;
@@ -455,6 +527,13 @@ impl Coordinator {
                 if let Some(p) = self.production.take() {
                     self.finished = Some(p);
                 }
+                if self.phase == Phase::Stopping {
+                    if self.pending_start.is_some() {
+                        self.error = None;
+                        self.status = "切换频道…".into();
+                    }
+                    return;
+                }
                 // 有限重连：仅流曾建立后中断（用户停止走 user_stop → Stopping 分支不触发）
                 if self.was_active
                     && self.retry < MAX_RETRIES
@@ -464,10 +543,8 @@ impl Coordinator {
                     self.retry += 1;
                     self.reconnect_at = Some(Instant::now() + RECONNECT_BACKOFF);
                     self.phase = Phase::Reconnecting;
-                    self.status = format!(
-                        "连接中断 ({e}) — 准备重连 ({}/{})",
-                        self.retry, MAX_RETRIES
-                    );
+                    self.status =
+                        format!("连接中断 ({e}) — 准备重连 ({}/{})", self.retry, MAX_RETRIES);
                     tracing::warn!("生产中断，进入第 {}/{} 次重连", self.retry, MAX_RETRIES);
                 } else {
                     self.error = Some(e.to_string());
@@ -507,10 +584,12 @@ impl Coordinator {
         // 3. 等 Stopped/Failed 事件收敛（poll 中处理），随后关会话
         self.phase = Phase::Stopping;
         self.stopping_since = Some(Instant::now());
+        self.stop_timeout_notified = false;
     }
 
     /// 用户点击停止（取消自动重连）。
     pub fn user_stop(&mut self, player: &mut Option<MpvPlayer>) {
+        self.pending_start = None;
         if matches!(self.phase, Phase::Idle | Phase::Stopping) {
             return;
         }
@@ -540,6 +619,7 @@ impl Coordinator {
 
     /// 应用退出：停播放器与生产、关会话、停 HTTP（允许短阻塞）。
     pub fn shutdown(&mut self, player: &mut Option<MpvPlayer>) {
+        self.pending_start = None;
         if let Some(p) = player {
             let _ = p.submit(PlayerCommand::Stop);
         }

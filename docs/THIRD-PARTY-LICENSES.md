@@ -16,6 +16,8 @@
 | libmpv2 / libmpv2-sys | 7.0.1 / 4.0.1 | MIT | libmpv FFI 绑定 |
 | eframe / egui / egui_glow | 0.37 | MIT OR Apache-2.0 | GUI 框架与 GL 后端 |
 | glow | 0.17 | MIT | OpenGL 封装 |
+| rfd | 0.15 | MIT | Windows 原生频道文件选择器 |
+| serde / serde_json | 1.x | MIT OR Apache-2.0 | 频道列表持久化与 JSON 导入 |
 | tiny_http | 0.12 | MIT OR Apache-2.0 | HLS 本机 HTTP 服务 |
 | crossbeam-channel | 0.5 | MIT OR Apache-2.0 | 事件通道 |
 | thiserror | 2.0 | MIT OR Apache-2.0 | 错误派生 |

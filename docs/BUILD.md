@@ -34,15 +34,73 @@ cargo build --release                # 发布构建（thin LTO）
 
 ## 运行
 
-直接运行 `zapit.exe`，在 UI 选择源类型（RTP / RTSP / dev-HLS）并输入 URL。
-RTSP 凭据在输入框填写（密码掩码，不进 URL、不落日志）。
+直接运行 `zapit.exe`，默认进入 IPTV 频道界面：
 
-### 环境变量（自动化/联调入口）
+- 侧栏右上角“导入”选择 JSON 频道列表；左侧栏按“频道组 → 频道”组织。
+- 左键点击频道即播放，第一次使用第一个源；右键频道可查看并切换源，选择会记住。
+- 底部左侧的尖括号按钮隐藏/恢复频道侧栏：展开时朝左，隐藏时朝右；频道组可单独展开或折叠。
+- 快速连续选台时只有最后一次选择生效；旧会话完全停止后才启动新频道。
+- 底部“停止”只停止当前会话，不删除频道或清除选源记录。
+- 侧栏底部的通栏“手动播放”按钮保留 RTP / RTSP / HLS（调试）地址输入、RTSP Transport 与独立凭据；底部状态栏可强制软件解码，状态点与状态文字位于其右侧并以竖线分隔。
+
+频道列表、每频道选源、侧栏显隐与分组展开状态保存在当前用户的
+`%APPDATA%\zapit\data\app.ron`，重启后恢复，但不会自动恢复播放。
+**URL 与可选凭据也会保存在该本地文件中**，请按敏感信息保护它；这些信息不会
+显示在频道界面或写入应用日志。没有系统凭据库或云端同步。
+
+### 频道列表 JSON 格式
+
+首版格式 `version: 1`，结构为“频道组 → 频道 → 源”：
+
+```json
+{
+  "version": 1,
+  "groups": [
+    {
+      "name": "央视频道",
+      "channels": [
+        {
+          "name": "CCTV-1 综合",
+          "sources": [
+            {
+              "name": "首选源",
+              "url": "rtp://239.255.0.1:1025"
+            },
+            {
+              "name": "备用源",
+              "url": "rtsp://192.0.2.10:554/live",
+              "transport": "tcp"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+字段规则：
+
+| 字段 | 规则 |
+|------|------|
+| `version` | 必填，当前仅支持 `1`；未知字段会被拒绝 |
+| `groups[].name` | 必填，组名不能重复 |
+| `channels[].name` | 必填，同组内不能重复 |
+| `sources[]` | 每个频道至少一个源；缺省源名自动显示“源 N”，同频道源名不能重复 |
+| `sources[].url` | 必填，仅支持 `rtp://` 或 `rtsp://`；不在频道界面展示 |
+| `sources[].transport` | 仅 RTSP 可用：`auto`（默认）、`tcp`、`udp` |
+| `sources[].username` / `password` | 可选 RTSP 独立凭据；填写密码时必须有非空用户名 |
+
+整个文件通过解析和语义校验后才显示导入确认；错误会定位到具体
+`groups[i].channels[j].sources[k]`，不回显敏感 URL。导入采用**整体替换**而非
+合并：确认后替换当前列表并停止播放，校验或取消不会影响原频道列表。
+
+### 开发模式（环境变量自动化/联调入口）
 
 | 变量 | 作用 |
 |------|------|
 | `ZAPIT_RTP=rtp://host:port` | 启动即自动接入 RTP 源 |
-| `ZAPIT_RTSP=rtsp://…` | 启动即自动接入 RTSP 源（UI 源下拉同步为 RTSP） |
+| `ZAPIT_RTSP=rtsp://…` | 启动即自动接入 RTSP 源（手动播放表单同步为 RTSP） |
 | `ZAPIT_RTSP_TRANSPORT=tcp\|udp` | 强制 RTSP 传输（缺省 auto） |
 | `ZAPIT_RTSP_USER` / `ZAPIT_RTSP_PASS` | RTSP 认证凭据（仅内存，不落盘不落日志） |
 | `ZAPIT_AUTOPLAY=http://…` | 开发模式：直接播放已知 HLS URL |
@@ -66,8 +124,8 @@ cargo test --workspace
   gst-rtsp-server 模拟源）；
 - `hls-runtime` 单元测试；
 - `windows-egui` 生命周期集成测试（`tests/lifecycle.rs`）：连续启停 /
-  切换源 / 中断重连 / 重试上限——无头驱动 Coordinator（播放器传 `None`），
-  依赖本地 gst-rtsp-server 模拟源，全程约 2 分钟。
+  最后请求换台 / 手动停止取消待切换 / 中断重连 / 重试上限——无头驱动
+  Coordinator（播放器传 `None`），依赖本地模拟源，全程约 2 分钟。
 
 ## 已知行为
 
