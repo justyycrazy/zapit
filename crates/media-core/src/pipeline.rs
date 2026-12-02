@@ -6,10 +6,12 @@
 //! [RTSP] rtspsrc（内部协商/解复用）─┤→ tsdemux ─┬─ video/x-h264 → h264parse ─┐
 //!                                    │           └─ audio/mpeg(1) → avdec_mp2float
 //!                                    │                → audioconvert → audioresample
-//!                                    │                → avenc_aac → aacparse ─────┤
+//!                                    │                → capsfilter(48k/2ch) → avenc_aac
+//!                                    │                → aacparse ─────┤
 //!                                    │                                      hlssink2
 //! ```
-//! - 视频直拷（不解码），MP2 解码后重编码为 AAC-LC（48k/立体声/192k）；
+//! - 视频直拷（不解码），MP2 解码后重编码为 AAC-LC（48k/立体声/192k；
+//!   48k/2ch 经 capsfilter 强制，AAC 直通路径参数随源）；
 //! - tsdemux 动态 pad caps 是编码的最终验证；
 //! - rtspsrc 负责 DESCRIBE/SETUP/PLAY、SDP、Transport、Session/Keepalive；
 //!   拆除时 set_state(NULL) 触发 TEARDOWN；
@@ -222,6 +224,17 @@ impl NormalizedPipeline {
         let dec = make_element("avdec_mp2float")?;
         let audioconvert = make_element("audioconvert")?;
         let audioresample = make_element("audioresample")?;
+        // 统一规格落地：转码路径输出固定 48kHz/立体声。avenc_aac 无采样率/
+        // 声道属性，协商默认随源（44.1k/单声道会原样编出）——用 capsfilter
+        // 在 resample 之后强制，由 audioconvert/audioresample 完成实际变换。
+        let audio_spec = make_element("capsfilter")?;
+        audio_spec.set_property(
+            "caps",
+            &gst::Caps::builder("audio/x-raw")
+                .field("rate", 48000i32)
+                .field("channels", 2i32)
+                .build(),
+        );
         let aacenc = make_element("avenc_aac")?;
         aacenc.set_property("bitrate", 192000i32);
         let aacparse = make_element("aacparse")?;
@@ -246,6 +259,7 @@ impl NormalizedPipeline {
             &dec,
             &audioconvert,
             &audioresample,
+            &audio_spec,
             &aacenc,
             &aacparse,
             &hls,
@@ -255,7 +269,8 @@ impl NormalizedPipeline {
         audioparse.link(&dec)?;
         dec.link(&audioconvert)?;
         audioconvert.link(&audioresample)?;
-        audioresample.link(&aacenc)?;
+        audioresample.link(&audio_spec)?;
+        audio_spec.link(&aacenc)?;
         aacenc.link(&aacparse)?;
 
         // hlssink2 request pad：video（H.264 直拷）与 audio（AAC）

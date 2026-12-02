@@ -14,6 +14,7 @@
 //! - PLAY 成功但无 RTP（假服务器握手后静默）
 //! - 401 认证失败 → AuthFailed 分类（独立凭据输入）
 //! - 多 slice ES AU 对齐回归（x264enc sliced-threads，锁定 ad2df18）
+//! - 规格归一化回归（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）
 //! - 认证失败（假服务器始终 401）
 //!
 //! 真实 RTSP 服务测试须在获得确认后单独进行。
@@ -83,6 +84,14 @@ const H264_ES_LAUNCH: &str = "( \
     videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
     videoconvert ! openh264enc enable-frame-skip=false bitrate=400000 ! \
     rtph264pay name=pay0 pt=96 )";
+
+/// 44.1kHz/单声道 MP2 工厂：规格归一化回归的非 48k/非立体声输入形态。
+const MP2T_LAUNCH_44K_MONO: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 gop-size=25 ! \
+    h264parse config-interval=-1 ! mpegtsmux name=mux ! rtpmp2tpay name=pay0 pt=33 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=44100,channels=1 ! \
+    audioconvert ! avenc_mp2 bitrate=128000 ! mux. )";
 
 /// 在本地线程启动 gst-rtsp-server，返回 (端口, 主循环句柄)。
 /// 随机端口存在被系统抢占的窗口（pick→close→bind 之间），attach 失败时
@@ -308,6 +317,177 @@ fn wait_events(
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
+}
+
+// ==================== 规格归一化回归 ====================
+
+/// 播放列表中最后一个分片（写入最完整）的路径。
+fn last_segment(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(dir.join("index.m3u8")).ok()?;
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .last()
+        .map(|name| dir.join(name))
+}
+
+/// 重放一个 MPEG-TS 分片，实测音频输出 (采样率, 声道数)。
+/// 经 filesrc → tsdemux → queue → aacparse → fakesink（视频 → fakesink
+/// 兜底），在 aacparse 输出侧 sink pad 上捕获协商 caps——aacparse 解析
+/// ADTS 头后会在 caps 给出 rate/channels。不引入 pbutils 依赖，也不扩
+/// 插件白名单（filesrc/typefind 为白名单内既有元件）。
+fn probe_aac_spec(segment: &std::path::Path) -> Option<(i32, i32)> {
+    use gstreamer::prelude::*;
+    use std::sync::{Arc, Mutex};
+
+    let pipeline = gstreamer::Pipeline::new();
+    let src = gstreamer::ElementFactory::make("filesrc")
+        .name("spec-probe-src")
+        .property("location", segment.to_string_lossy().to_string())
+        .build()
+        .ok()?;
+    let demux = gstreamer::ElementFactory::make("tsdemux")
+        .name("spec-probe-demux")
+        .build()
+        .ok()?;
+    let audio_queue = gstreamer::ElementFactory::make("queue").build().ok()?;
+    let video_queue = gstreamer::ElementFactory::make("queue").build().ok()?;
+    let aacparse = gstreamer::ElementFactory::make("aacparse").build().ok()?;
+    let audio_sink = gstreamer::ElementFactory::make("fakesink").build().ok()?;
+    let video_sink = gstreamer::ElementFactory::make("fakesink").build().ok()?;
+    audio_sink.set_property("sync", false);
+    video_sink.set_property("sync", false);
+
+    pipeline.add(&src).ok()?;
+    pipeline.add(&demux).ok()?;
+    pipeline.add(&audio_queue).ok()?;
+    pipeline.add(&video_queue).ok()?;
+    pipeline.add(&aacparse).ok()?;
+    pipeline.add(&audio_sink).ok()?;
+    pipeline.add(&video_sink).ok()?;
+    src.link(&demux).ok()?;
+    audio_queue.link(&aacparse).ok()?;
+    aacparse.link(&audio_sink).ok()?;
+    video_queue.link(&video_sink).ok()?;
+
+    // tsdemux 动态 pad：音频 → 解析链；其余（视频）→ 队列 → fakesink 兜底。
+    // 两支都必须经 queue：tsdemux 单线程顺序推 pad，直连 fakesink 会在
+    // 预滚 push 上阻塞、饿死另一支（与生产管线拓扑同一约束）
+    demux.connect_pad_added(move |_d, pad| {
+        let caps = pad
+            .current_caps()
+            .unwrap_or_else(|| pad.query_caps(None));
+        let is_audio = caps.iter().any(|s| s.name().starts_with("audio"));
+        let sink = if is_audio {
+            audio_queue.static_pad("sink")
+        } else {
+            video_queue.static_pad("sink")
+        };
+        if let Some(sink) = sink {
+            let _ = pad.link(&sink);
+        }
+    });
+
+    // 在 aacparse 输出侧 sink pad 上捕获协商 caps（含解析出的 rate/channels）
+    let found: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
+    let sink_pad = audio_sink.static_pad("sink")?;
+    let found_capture = found.clone();
+    sink_pad.connect_notify(Some("caps"), move |pad, _| {
+        if let Some(caps) = pad.current_caps() {
+            if let Some(s) = caps.structure(0) {
+                if let (Ok(rate), Ok(channels)) =
+                    (s.get::<i32>("rate"), s.get::<i32>("channels"))
+                {
+                    *found_capture.lock().expect("caps 锁") = Some((rate, channels));
+                }
+            }
+        }
+    });
+
+    pipeline.set_state(gstreamer::State::Playing).ok()?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let result = loop {
+        if let Some(spec) = found.lock().expect("caps 锁").clone() {
+            break Some(spec);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = pipeline.set_state(gstreamer::State::Null);
+    result
+}
+
+#[test]
+fn rtsp_mp2_44100_mono_normalized() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_mp2_44100_mono_normalized（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH_44K_MONO);
+    let dir = std::env::temp_dir().join(format!("zapit-rtsp-44k-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut running = false;
+    let mut failed = None;
+    wait_events(&handle, deadline, |ev| match ev {
+        ProductionEvent::Running => {
+            running = true;
+            true
+        }
+        ProductionEvent::Failed(e) => {
+            failed = Some(e.clone());
+            true
+        }
+        _ => false,
+    });
+    assert!(running, "未达 Running: {failed:?}");
+
+    let ready_at = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ready_at && !hls_ready(&dir) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(hls_ready(&dir), "HLS 未就绪");
+
+    // 先停生产再探测：探针会持打开分片文件，与 hlssink2 滚动删除并发
+    // 会撞文件锁（Windows 上表现为删除报错），且探测只需文件不需活流
+    handle.stop();
+    let stop_deadline = Instant::now() + Duration::from_secs(15);
+    let mut stopped = false;
+    while Instant::now() < stop_deadline {
+        match handle.events.try_recv() {
+            Ok(ProductionEvent::Stopped) => {
+                stopped = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(stopped, "停止后未收到 Stopped");
+
+    // 核心断言：44.1kHz/单声道 MP2 源 → 输出 AAC 必须归一化 48kHz/立体声
+    let segment = last_segment(&dir).expect("无分片");
+    let (rate, channels) = probe_aac_spec(&segment)
+        .expect("分片内未解析到带 rate/channels 的音频 caps");
+    assert_eq!(rate, 48000, "采样率未归一化（capsfilter 未生效？）");
+    assert_eq!(channels, 2, "声道未归一化（capsfilter 未生效？）");
+
+    handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+    loop_.quit();
+    eprintln!("PASS: 44.1k/单声道 MP2 → AAC 48k/立体声（规格归一化）");
 }
 
 // ==================== 正路径：TCP 成功 → 全链 ====================

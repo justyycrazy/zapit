@@ -46,11 +46,14 @@ HLS → 本机 HTTP → libmpv 消费 → OpenGL/egui 合成。Windows 应用内
 
 ## 四、统一 HLS 输出规格（未变）
 
-MPEG-TS 分片；H.264 直接复制；AAC-LC 48kHz/立体声/192kb/s（MP2 源经
-avdec_mp2float→avenc_aac 转码，AAC 源直拷）；目标 2s 分片、滚动 5 片；
-hlssink2(splitmuxsink) 分段。**超出原计划的实现保证**：分段切点对齐
-IDR，段首含 SPS/PPS（真实源实测 118/118 段对齐）——这是 ES 马赛克
-修复（`ad2df18`）的产物，原计划仅要求"切片落在关键帧"。
+MPEG-TS 分片；H.264 直接复制；AAC-LC 48kHz/立体声/192kb/s——48kHz/
+立体声由转码尾部 capsfilter 强制（44.1kHz/单声道源回归
+`rtsp_mp2_44100_mono_normalized` 锁定），192kb/s 固定；MP2 源经
+avdec_mp2float→avenc_aac 转码，AAC 源直通（直 copy，参数随源）；
+目标 2s 分片、滚动 5 片；hlssink2(splitmuxsink) 分段。**超出原计划
+的实现保证**：分段切点对齐 IDR，段首含 SPS/PPS（真实源实测 118/118
+段对齐）——这是 ES 马赛克修复（`ad2df18`）的产物，原计划仅要求
+"切片落在关键帧"。
 
 ## 五、关键实现决策与偏差记录
 
@@ -90,9 +93,9 @@ IDR，段首含 SPS/PPS（真实源实测 118/118 段对齐）——这是 ES �
 | 套件 | 数量 | 说明 |
 |------|------|------|
 | media-core 单元 | 32 | 配置/描述符/脱敏/错误分类等 |
-| media-core `tests/rtsp.rs` | 10 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
+| media-core `tests/rtsp.rs` | 11 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
-| 门控回归记录 | 11/11 | 2026-11-30 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验与多 slice 回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
+| 门控回归记录 | 12/12 | 2026-12-01 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归与 48k/2ch 规格归一化回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
 | hls-runtime 单元 | 6 | 会话/令牌/就绪检测 |
 | windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |

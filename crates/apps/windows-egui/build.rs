@@ -51,7 +51,7 @@ const PLUGIN_ALLOWLIST: &[&str] = &[
     "gsttypefindfunctions.dll", // typefind（媒体探测基础设施，兜底）
     "gstmpegtsmux.dll",     // mpegtsmux（splitmuxsink 内部按名创建）
     "gstmultifile.dll",     // splitmuxsink
-    "gstcoreelements.dll",  // funnel / queue / fakesink / filesink
+    "gstcoreelements.dll",  // funnel / queue / fakesink / filesink / capsfilter
     // 测试专用（模拟源）
     "gstvideotestsrc.dll",  // videotestsrc
     "gstaudiotestsrc.dll",  // audiotestsrc
