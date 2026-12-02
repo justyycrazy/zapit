@@ -50,11 +50,19 @@ pub struct RtpSourceConfig {
     pub payload_mode: PayloadMode,
     /// 等待首个 RTP 包的超时（默认 10s）。
     pub receive_timeout: Duration,
-    /// 显式端口复用（多接收者同机场景；Windows 上对应 SO_REUSEADDR/REUSEADDR 语义差异由 OS 裁决）。
+    /// 端口复用（SO_REUSEADDR）：组播地址默认开启——同机多个接收者（如两个
+    /// 实例同看一组）可绑同一端口，各自收到完整数据；单播地址默认关闭——
+    /// 同端口已有接收者时绑定立即失败，而不是两边都"正常"却只有一边收到
+    /// 数据（单播只会投递给其中一个接收者）。
     pub reuse_addr: bool,
 }
 
 impl RtpSourceConfig {
+    /// 地址是否为组播地址。
+    pub fn is_multicast(&self) -> bool {
+        self.addr.ip().is_multicast()
+    }
+
     pub fn from_rtp_url(url: &str) -> Result<Self, crate::ProductionError> {
         let rest = url.strip_prefix("rtp://").ok_or_else(|| {
             crate::ProductionError::InvalidConfig("非 rtp:// URL: 协议前缀不匹配".into())
@@ -70,7 +78,7 @@ impl RtpSourceConfig {
             interface: None,
             payload_mode: PayloadMode::Auto,
             receive_timeout: Duration::from_secs(10),
-            reuse_addr: true,
+            reuse_addr: addr.ip().is_multicast(),
         })
     }
 }
@@ -155,6 +163,20 @@ mod tests {
             panic!("应为 RTP 变体");
         };
         assert_eq!(r.addr.to_string(), "239.61.4.176:1025");
+    }
+
+    #[test]
+    fn multicast_url_enables_port_reuse() {
+        let cfg = RtpSourceConfig::from_rtp_url("rtp://239.61.4.176:1025").expect("合法 rtp URL");
+        assert!(cfg.is_multicast());
+        assert!(cfg.reuse_addr, "组播地址默认复用端口");
+    }
+
+    #[test]
+    fn unicast_url_disables_port_reuse() {
+        let cfg = RtpSourceConfig::from_rtp_url("rtp://127.0.0.1:5004").expect("合法 rtp URL");
+        assert!(!cfg.is_multicast());
+        assert!(!cfg.reuse_addr, "单播地址默认不复用端口");
     }
 
     #[test]

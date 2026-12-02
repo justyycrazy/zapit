@@ -37,9 +37,12 @@ pub fn ensure_gstreamer() -> Result<(), ProductionError> {
 
 /// 未显式配置插件路径时，探测常见位置并设置 GST_PLUGIN_SYSTEM_PATH。
 ///
-/// 背景：当进程从 target 目录加载了本地副本的 libgstreamer（构建期把
-/// 运行时 DLL 复制到 exe 旁），GStreamer 按 DLL 位置推导的插件目录会失效；
-/// 显式指向插件目录（exe 旁 gstreamer-plugins/，或 GStreamer 安装根）修复之。
+/// 探测与平台无关，依次看三处：exe 旁的 `gstreamer-plugins/`（Windows 构建
+/// 时 build.rs 把运行时所需插件复制到这里——进程从 target 目录加载了本地
+/// 副本的 libgstreamer 时，按 DLL 位置推导的插件目录会失效）、其上一级
+/// 目录的 `gstreamer-plugins/`、以及 `PKG_CONFIG_PATH` 上两级推导的
+/// `lib/gstreamer-1.0`（<安装根>/lib/pkgconfig → <安装根>/lib/gstreamer-1.0）。
+/// 都不存在则不设置，沿用 GStreamer 默认搜索路径（Linux 发行版包的常态）。
 fn ensure_plugin_path() {
     if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_some() {
         return;
@@ -54,7 +57,7 @@ fn ensure_plugin_path() {
         }
     }
     if let Ok(pc) = std::env::var("PKG_CONFIG_PATH") {
-        // PKG_CONFIG_PATH = <安装根>\lib\pkgconfig → <安装根>\lib\gstreamer-1.0
+        // PKG_CONFIG_PATH = <安装根>/lib/pkgconfig → <安装根>/lib/gstreamer-1.0
         let p = std::path::PathBuf::from(pc);
         if let Some(root) = p.parent().and_then(|l| l.parent()) {
             candidates.push(root.join("lib").join("gstreamer-1.0"));

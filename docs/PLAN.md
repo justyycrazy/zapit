@@ -101,7 +101,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 
 | 套件 | 数量 | 说明 |
 |------|------|------|
-| media-core 单元 | 35 | 配置/描述符/脱敏/错误分类/SPS 探测/视频 PTS 归一等 |
+| media-core 单元 | 39 | 配置/描述符/脱敏/错误分类/SPS 探测/视频 PTS 归一等 + **RTP 端口复用**（组播同端口可绑两个接收者、单播第二个绑定失败；组播 URL 默认复用、单播 URL 默认不复用） |
 | media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
 | 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |

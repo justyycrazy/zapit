@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::config::RtpSourceConfig;
 use crate::ProductionEvent;
@@ -32,7 +33,7 @@ impl RtpConnector {
     /// 绑定端口并加入组播（组播地址时）。
     pub fn open(cfg: &RtpSourceConfig, stop: Arc<AtomicBool>) -> Result<Self, ProductionError> {
         let socket = bind_socket(&cfg)?;
-        if is_multicast(&cfg.addr) {
+        if cfg.is_multicast() {
             join_multicast(&socket, &cfg)?;
         }
         Ok(Self {
@@ -160,32 +161,30 @@ pub enum ConnectorResult {
     Stopped,
 }
 
-/// 绑定接收 socket（默认复用端口；Windows 下 SO_REUSEADDR 允许多接收者共存）。
+/// 绑定接收 socket。
+///
+/// 端口复用（SO_REUSEADDR）由 `reuse_addr` 决定：组播默认开启——同机多个
+/// 接收者（如两个实例同看一组）可绑同一端口，各自收到完整数据；单播默认
+/// 关闭——同端口已有接收者时绑定立即失败，而不是两边都"正常"却只有一边
+/// 收到数据（单播只会投递给其中一个接收者）。std 在 Windows 上不提供
+/// 这个选项，故经 socket2 创建 socket。
 fn bind_socket(cfg: &RtpSourceConfig) -> Result<UdpSocket, ProductionError> {
-    let bind_addr = SocketAddr::new(
-        if is_multicast(&cfg.addr) {
-            std::net::Ipv4Addr::UNSPECIFIED.into()
-        } else {
-            // 单播测试源：绑定通配地址以接收发往本机任意接口的数据
-            std::net::Ipv4Addr::UNSPECIFIED.into()
-        },
-        cfg.addr.port(),
-    );
-    let socket = UdpSocket::bind(bind_addr).map_err(|e| ProductionError::UdpBind(e.to_string()))?;
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| ProductionError::UdpBind(e.to_string()))?;
     if cfg.reuse_addr {
-        // std 暴露的是 SO_REUSEADDR；Windows 上语义接近“允许多绑定”
+        socket
+            .set_reuse_address(true)
+            .map_err(|e| ProductionError::UdpBind(e.to_string()))?;
     }
+    // 绑定通配地址以接收发往本机任意接口的数据（组播地址只用于 join）
+    let bind_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.addr.port());
+    socket
+        .bind(&bind_addr.into())
+        .map_err(|e| ProductionError::UdpBind(e.to_string()))?;
     socket
         .set_read_timeout(Some(RECV_TICK))
         .map_err(|e| ProductionError::UdpBind(e.to_string()))?;
-    Ok(socket)
-}
-
-fn is_multicast(addr: &SocketAddr) -> bool {
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) => v4.is_multicast(),
-        std::net::IpAddr::V6(v6) => v6.is_multicast(),
-    }
+    Ok(socket.into())
 }
 
 /// 加入组播组（可选指定本地接口）。
@@ -217,3 +216,45 @@ fn join_multicast(socket: &UdpSocket, cfg: &RtpSourceConfig) -> Result<(), Produ
 }
 
 use std::net::IpAddr;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PayloadMode;
+
+    fn cfg(addr: &str, reuse_addr: bool) -> RtpSourceConfig {
+        RtpSourceConfig {
+            addr: addr.parse().expect("合法地址"),
+            interface: None,
+            payload_mode: PayloadMode::Auto,
+            receive_timeout: Duration::from_secs(10),
+            reuse_addr,
+        }
+    }
+
+    /// 首个接收者绑端口 0 由系统分配，避免与其他测试进程抢固定端口；
+    /// 返回 (首个接收者, 同端口同复用设置的第二个配置)。
+    fn first_receiver(reuse_addr: bool) -> (UdpSocket, RtpSourceConfig) {
+        let first = bind_socket(&cfg("0.0.0.0:0", reuse_addr)).expect("首个接收者绑定");
+        let port = first.local_addr().expect("本地地址").port();
+        (first, cfg(&format!("239.255.42.42:{port}"), reuse_addr))
+    }
+
+    #[test]
+    fn reuse_lets_two_receivers_bind_same_port() {
+        let (_first, second) = first_receiver(true);
+        assert!(
+            bind_socket(&second).is_ok(),
+            "复用时第二个接收者应能绑定同一端口"
+        );
+    }
+
+    #[test]
+    fn no_reuse_rejects_second_receiver_on_same_port() {
+        let (_first, second) = first_receiver(false);
+        match bind_socket(&second) {
+            Err(ProductionError::UdpBind(_)) => {}
+            other => panic!("不复用时第二个接收者应绑定失败，实际: {other:?}"),
+        }
+    }
+}

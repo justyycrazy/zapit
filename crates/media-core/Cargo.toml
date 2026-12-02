@@ -13,6 +13,8 @@ gstreamer-rtsp = "0.25"
 crossbeam-channel.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# UDP socket 选项（SO_REUSEADDR）：std 在 Windows 上不提供
+socket2.workspace = true
 
 [dev-dependencies]
 # 集成测试的日志初始化与本地 RTSP 模拟服务

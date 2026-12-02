@@ -27,9 +27,12 @@ zapit 用 dev-HLS 模式直接播放该 URL 即可，无需任何代码改动。
 把它跑在 NAS 上的要点：
 
 1. **运行时**：NAS 需安装 GStreamer 1.28+（Linux 发行版包管理器提供）。
-   `media-core::ensure_gstreamer` 当前含 Windows 特定的插件路径探测
-   （exe 旁 `gstreamer-plugins/` 与 MSVC pkg-config 推导）；Linux 上
-   系统插件路径即默认搜索路径，`GST_PLUGIN_SYSTEM_PATH` 无需设置。
+   `media-core::ensure_gstreamer` 在未设置 `GST_PLUGIN_SYSTEM_PATH` 时会
+   探测插件目录，探测本身与平台无关（exe 旁 `gstreamer-plugins/`、其上一级
+   目录、`PKG_CONFIG_PATH` 推导的 `lib/gstreamer-1.0`）；发行版安装下这些
+   候选都不存在，沿用系统默认搜索路径，无需设置。运行环境若设置了
+   `PKG_CONFIG_PATH` 且推导目录存在（自行构建 GStreamer 到非系统前缀的
+   镜像常这样设置），则以该目录为准——该变量是替换默认搜索路径而非追加。
 2. **构建**：Rust 交叉编译目标按 NAS 平台选择（如
    `aarch64-unknown-linux-gnu`），pkg-config 交叉配置 GStreamer；
    `libmpv`/egui 等播放侧依赖**不在** NAS 侧构建（只编 media-core +
@@ -40,6 +43,12 @@ zapit 用 dev-HLS 模式直接播放该 URL 即可，无需任何代码改动。
 4. **凭据安全**：RTSP token/凭据经环境变量或配置注入 NAS 侧进程，
    遵循同样的"不落盘不落日志"约束；短期 token（如 URL 内嵌 20 分钟
    有效期）的续期属部署侧责任，zapit 侧方案尚未立项。
+5. **会话根目录**：`HlsRuntime::new(root)` 启动时一次性清理无主的遗留目录
+   （见下方 `.owner`），`root` 须位于本地文件系统。`default_session_root()`
+   取系统临时目录下的 `zapit-hls/`（Linux 即 `/tmp/zapit-hls/`）：`/tmp`
+   全机共享，而会话目录名就是访问令牌——非容器部署且多用户时把 `TMPDIR`
+   指向仅服务用户可访问的目录，或用 `HlsRuntime::new` 自行传入私有目录；
+   容器内 `/tmp` 私有，无需处理。
 
 ## 复用形态三：LAN 内标准对接（推荐目标）
 

@@ -19,6 +19,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 crossbeam-channel = "0.5"
 tiny_http = "0.12"
 uuid = { version = "1", features = ["v4"] }
+socket2 = "0.6"
 
 [profile.dev]
 opt-level = 1
