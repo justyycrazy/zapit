@@ -2,7 +2,7 @@
 //!
 //! 当前三条计划：MPEG-TS 中的 H.264（直拷）+ MP2（解码→AAC-LC）；
 //! MPEG-TS 中的 H.264 + AAC（达标 AAC-LC 48k/2ch 直通，否则转码归一）；
-//! RTSP 直推 ES 的 H.264 + AAC（AAC 直 copy）。
+//! RTSP 直推 ES 的 H.264 + AAC（与 TS 同一机制的条件归一）。
 //! 新格式 = 新 Prober + 新 Descriptor 变体 + 新 Plan（静态注册表扩展点）。
 
 /// 视频编码。
@@ -39,8 +39,8 @@ impl SourceDescriptor {
         }
     }
 
-    /// RTSP 直推 ES：H.264 视频 + AAC 音频（AAC 直 copy 不转码）。
-    /// 输出 AAC 参数随源；固定 48k/stereo/192k 转码规格仅约束 MP2 路径。
+    /// RTSP 直推 ES：H.264 视频 + AAC 音频（条件归一：达标直通、否则转码）。
+    /// 输出 AAC 规格恒为 AAC-LC 48k/立体声（192k 仅约束转码路径）。
     pub fn h264_aac_es() -> Self {
         Self {
             video: VideoCodec::H264,
@@ -71,7 +71,7 @@ impl Default for HlsOutputSpec {
 /// 标准化计划：由 Descriptor 派生的管线构建说明。
 ///
 /// 当前三条计划（静态注册表）：H264 copy + MP2→AAC-LC 转码；H264 copy +
-/// TS 中 AAC 条件归一（达标直通、否则转码）；H264 copy + AAC 直 copy
+/// TS/ES 中 AAC 条件归一（达标直通、否则转码）
 /// （RTSP ES）。`plan_for` 是注册表入口：不认识的 Descriptor 返回错误
 /// （不猜测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub enum NormalizationPlan {
     /// H.264 直拷 + TS 中 AAC 条件归一：达标（AAC-LC 48k/2ch）直通，
     /// 否则解码转码归一（RTP/RTSP MPEG-TS 路径，caps 驱动分支）。
     H264CopyAacTs,
-    /// H.264 直拷 + AAC 直 copy + hlssink2（RTSP H.264+AAC ES 路径）。
+    /// H.264 直拷 + AAC 条件归一 + hlssink2（RTSP H.264+AAC ES 路径）。
     H264CopyAacPassthrough,
 }
 

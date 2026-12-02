@@ -39,7 +39,7 @@ HLS → 本机 HTTP → libmpv 消费 → OpenGL/egui 合成。Windows 应用内
 | RTP 组播/单播 MPEG-TS（H.264+MP2） | `mpeg-ts-in-rtp` | appsrc 重放 → rtpmp2tdepay → tsdemux → H.264 直拷 + MP2→AAC 转码 | 已验证（真实组播源） |
 | RTP/RTSP MPEG-TS（H.264+AAC） | 同上（音频经 caps 确认） | tsdemux → aacparse → **达标（LC/48k/2ch）直通；否则解码转码归一 48k/2ch** | 门控回归（直通 + 兜底两形态） |
 | RTSP MPEG-TS（H.264+MP2） | 同上 | rtspsrc（内部解负载）→ tsdemux（共用尾部） | 已验证（本地模拟，门控测试） |
-| RTSP H.264+AAC ES | `rtp-es-rtsp` | rtspsrc → rtph264depay/rtpmp4gdepay → h264parse/aacparse → **capsfilter(au+byte-stream)** → funnel → hlssink2 | 已验证（真实源受控采样 126 段） |
+| RTSP H.264+AAC ES | `rtp-es-rtsp` | rtspsrc → rtph264depay/rtpmp4gdepay → **SPS 门控** / aacparse → adts capsfilter → queue → **条件归一（达标直通 / 否则转码）** → funnel → hlssink2 | 已验证（真实源受控采样 126 段；条件归一门控回归） |
 | 其他（H265/PCMA/加密等） | — | 结构化报错 + fakesink 兜底 | 分类错误已实现 |
 
 计划外扩展：原计划明确"H.264+AAC ES 首版应报不支持"，应用户要求扩展为
@@ -50,10 +50,11 @@ HLS → 本机 HTTP → libmpv 消费 → OpenGL/egui 合成。Windows 应用内
 MPEG-TS 分片；H.264 直接复制；AAC-LC 48kHz/立体声/192kb/s——48kHz/
 立体声由转码尾部 capsfilter 强制（44.1kHz/单声道源回归
 `rtsp_mp2_44100_mono_normalized` 锁定），192kb/s 固定；MP2 源经
-avdec_mp2float→avenc_aac 转码；**TS 中的 AAC 按条件归一**：达标
-（AAC-LC 48k/2ch）直通、否则解码转码归一（回归
-`rtsp_aac_ts_passthrough`/`rtsp_aac_ts_transcoded`），保证任何源的
-输出音频规格一致；RTSP ES 的 AAC 直通（参数随源）为已知直通形态；
+avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件归一**：
+达标（AAC-LC 48k/2ch）直通、否则解码转码归一（回归
+`rtsp_aac_ts_passthrough`/`rtsp_aac_ts_transcoded` 与
+`rtsp_es_aac_passthrough`/`rtsp_es_aac_transcoded`），保证**任何源、
+任何容器**的输出音频规格一致——客户端解码器只需覆盖 AAC-LC；
 目标 2s 分片、滚动 5 片；hlssink2(splitmuxsink) 分段。**超出原计划
 的实现保证**：分段切点对齐 IDR，段首含 SPS/PPS（真实源实测 118/118
 段对齐）——这是 ES 马赛克修复（`ad2df18`）的产物，原计划仅要求
@@ -63,7 +64,7 @@ avdec_mp2float→avenc_aac 转码；**TS 中的 AAC 按条件归一**：达标
 
 | # | 事项 | 原计划 | 实际实现 | 依据提交 |
 |---|------|--------|---------|---------|
-| 1 | H.264+AAC ES | 首版报"不支持" | 支持直推（AAC 直 copy） | `fdd0e19` |
+| 1 | H.264+AAC ES | 首版报"不支持" | 支持直推；AAC 条件归一与 TS 路径同一机制（原为"直 copy 参数随源"，后统一） | `fdd0e19` |
 | 2 | 多 slice H.264（每帧 4-5 slice） | 未预见 | ES 分支强制 `alignment=au` 聚合：每 PES=完整帧+完整 PTS、分段对齐 IDR；修复 mpv/ffmpeg 丢包与马赛克 | `283a689`→`ad2df18` |
 | 3 | token 型 RTSP 服务 | 未预见 | before-send 信号重写 SETUP URI 保留原 query；独立凭据经 rtspsrc 属性传入 | `e5d248e`、`706af38` |
 | 4 | 状态机相位 | ResolvingSource/BuildingPipeline/Ready 独立相位 | 合并进 Connecting/ProbingPayload/Loading；新增 Error 相位 | `894fd5f` |
@@ -100,9 +101,9 @@ avdec_mp2float→avenc_aac 转码；**TS 中的 AAC 按条件归一**：达标
 | 套件 | 数量 | 说明 |
 |------|------|------|
 | media-core 单元 | 33 | 配置/描述符/脱敏/错误分类等 |
-| media-core `tests/rtsp.rs` | 14 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
+| media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
-| 门控回归记录 | 15/15 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS 中 AAC 条件归一回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
+| 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
 | hls-runtime 单元 | 6 | 会话/令牌/就绪检测 |
 | windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |

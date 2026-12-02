@@ -16,6 +16,8 @@
 //! - 多 slice ES AU 对齐回归（x264enc sliced-threads，锁定 ad2df18）
 //! - 规格归一化回归（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）
 //! - TS 中 AAC 条件归一：达标（LC/48k/2ch）直通；非达标（44.1k/单声道）转码归一
+//! - ES 中 AAC 条件归一：达标直通；非达标转码归一（与 TS 同一机制）
+//! - ES 视频 SPS 门控：长 GOP 中途加入时放行（depay 从 SDP 注入 SPS）
 //! - 稳健性回归：hlssink2 旧分片删除失败 → 降级为告警，会话存活
 //! - 认证失败（假服务器始终 401）
 //!
@@ -901,6 +903,24 @@ const H264_AAC_ES_LAUNCH: &str = "( \
     audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
     audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
 
+/// 非达标 AAC ES 工厂（44.1kHz/单声道 → 转码归一分支）。
+const H264_AAC_ES_LAUNCH_44K_MONO: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 ! \
+    rtph264pay name=pay0 pt=96 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=44100,channels=1 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
+
+/// 长 GOP（10s）且流内不重复 SPS 的 ES 工厂：模拟真实 RTSP 源——SDP 带
+/// sprop-parameter-sets，流内仅首个 IDR 前有 SPS。验证 ES 视频 SPS 门控
+/// 在"加入点远离 IDR"时仍能放行（rtph264depay 从 SDP codec_data 注入 SPS）。
+const H264_AAC_ES_LAUNCH_LONG_GOP: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 gop-size=250 ! \
+    rtph264pay name=pay0 pt=96 config-interval=0 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
+
 #[test]
 fn rtsp_es_h264_aac_full_chain() {
     if !itest_enabled() {
@@ -955,6 +975,174 @@ fn rtsp_es_h264_aac_full_chain() {
     let _ = std::fs::remove_dir_all(&dir);
     loop_.quit();
     eprintln!("PASS: RTSP ES（H264+AAC）→ HLS 全链");
+}
+
+// ==================== ES 音频条件归一 ====================
+
+/// ES 全链用例骨架：跑通生产后断言描述符音频编码与输出分片规格。
+fn run_es_aac_case(case_id: &str, launch: &str, expect_spec: (i32, i32)) {
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(launch);
+    let dir = std::env::temp_dir().join(format!("zapit-rtsp-{case_id}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut running = false;
+    let mut audio_codec = None;
+    let mut failed = None;
+    wait_events(&handle, deadline, |ev| match ev {
+        ProductionEvent::DescriptorReady(d) => {
+            audio_codec = Some(d.audio);
+            false
+        }
+        ProductionEvent::Running => {
+            running = true;
+            true
+        }
+        ProductionEvent::Failed(e) => {
+            failed = Some(e.clone());
+            true
+        }
+        _ => false,
+    });
+    assert!(running, "{case_id}: 未达 Running: {failed:?}");
+    assert_eq!(audio_codec, Some(AudioCodec::Aac), "{case_id}: 描述符音频应为 AAC");
+
+    let ready_at = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ready_at && !hls_ready(&dir) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(hls_ready(&dir), "{case_id}: HLS 未就绪");
+
+    handle.stop();
+    let stop_deadline = Instant::now() + Duration::from_secs(15);
+    let mut stopped = false;
+    while Instant::now() < stop_deadline {
+        match handle.events.try_recv() {
+            Ok(ProductionEvent::Stopped) => {
+                stopped = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(stopped, "{case_id}: 停止后未收到 Stopped");
+
+    let segment = last_segment(&dir).expect("无分片");
+    let (rate, channels) = probe_aac_spec(&segment)
+        .expect("分片内未解析到带 rate/channels 的音频 caps");
+    assert_eq!((rate, channels), expect_spec, "{case_id}: 输出音频规格不符");
+
+    handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+    loop_.quit();
+}
+
+#[test]
+fn rtsp_es_aac_passthrough() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_es_aac_passthrough（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    // AAC-LC 48k/2ch ES 源：达标 → 直通分支（输出规格与源一致）
+    run_es_aac_case("es-pass", H264_AAC_ES_LAUNCH, (48000, 2));
+    eprintln!("PASS: ES 达标源直通（描述符 AAC + 48k/2ch）");
+}
+
+#[test]
+fn rtsp_es_aac_transcoded() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_es_aac_transcoded（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    // 44.1kHz/单声道 ES 源：未达标 → 转码归一分支（输出必须为 48k/2ch；
+    // 若误走直通，输出将是 44100/1，断言即失败）
+    run_es_aac_case("es-trans", H264_AAC_ES_LAUNCH_44K_MONO, (48000, 2));
+    eprintln!("PASS: ES 非达标源转码归一（44100/1 → 48k/2ch）");
+}
+
+#[test]
+fn rtsp_es_video_sps_gate_mid_join() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_es_video_sps_gate_mid_join（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    // 验证 ES 视频 SPS 门控在"中途加入"时放行：长 GOP（10s）+ 流内不重复
+    // SPS，第二个客户端在媒体运行 >11s 后接入（距上一个 IDR 边界 ~1s，
+    // 距下一个 ~9s）。门控须依靠 rtph264depay 从 SDP codec_data 注入的
+    // SPS 放行；若它误丢所有 buffer，第二个会话撞 15s PLAYING 超时。
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(H264_AAC_ES_LAUNCH_LONG_GOP);
+
+    // 会话 A：首个客户端，让 shared 媒体创建并跑到中途
+    let dir_a = std::env::temp_dir().join(format!("zapit-rtsp-midjoin-a-{}", std::process::id()));
+    std::fs::create_dir_all(&dir_a).expect("目录 A");
+    let a = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir_a),
+    )
+    .expect("启动 A");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut a_running = false;
+    wait_events(&a, deadline, |ev| match ev {
+        ProductionEvent::Running => { a_running = true; true }
+        ProductionEvent::Failed(e) => { panic!("会话 A 失败: {e}"); }
+        _ => false,
+    });
+    assert!(a_running, "会话 A 未达 Running");
+
+    // 让媒体跨过一个 IDR 边界后再接入 B：此时 B 的加入点距上一个 IDR ~1s
+    std::thread::sleep(Duration::from_secs(11));
+
+    // 会话 B：中途加入同一 shared 媒体
+    let dir_b = std::env::temp_dir().join(format!("zapit-rtsp-midjoin-b-{}", std::process::id()));
+    std::fs::create_dir_all(&dir_b).expect("目录 B");
+    let b = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir_b),
+    )
+    .expect("启动 B");
+    let b_start = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut b_running = false;
+    let mut b_failed = None;
+    wait_events(&b, deadline, |ev| match ev {
+        ProductionEvent::Running => { b_running = true; true }
+        ProductionEvent::Failed(e) => { b_failed = Some(e.clone()); true }
+        _ => false,
+    });
+    assert!(b_failed.is_none(), "中途加入会话 B 失败: {b_failed:?}");
+    assert!(b_running, "中途加入会话 B 未达 Running");
+    let elapsed = b_start.elapsed();
+    // 门控放行不应等到下一个 IDR（~9s 后）——depay 注入 SPS 后应即时放行
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "中途加入耗时 {elapsed:?}，疑似门控等到了下一个 IDR 才放行"
+    );
+
+    let ready_at = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ready_at && !hls_ready(&dir_b) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(hls_ready(&dir_b), "会话 B HLS 未就绪");
+
+    a.stop();
+    b.stop();
+    a.join();
+    b.join();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    loop_.quit();
+    eprintln!("PASS: ES 视频 SPS 门控在中途加入（长 GOP）时放行，耗时 {elapsed:?}");
 }
 
 // ==================== SDP/编码不支持（H.264 ES 直推） ====================

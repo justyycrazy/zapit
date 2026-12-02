@@ -33,8 +33,11 @@ TESTS=(
   rtsp_auth_failure
   rtsp_auto_negotiates
   rtsp_connect_refused
+  rtsp_es_aac_passthrough
+  rtsp_es_aac_transcoded
   rtsp_es_h264_aac_full_chain
   rtsp_es_multislice_au_alignment
+  rtsp_es_video_sps_gate_mid_join
   rtsp_fragment_delete_survives
   rtsp_h264_es_reported_unsupported
   rtsp_mp2_44100_mono_normalized

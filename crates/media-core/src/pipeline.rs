@@ -17,7 +17,7 @@
 //!                                    │                                              hlssink2
 //! ```
 //! - 视频直拷（不解码），MP2 解码后重编码为 AAC-LC（48k/立体声/192k；
-//!   48k/2ch 经 capsfilter 强制，AAC 直通路径参数随源）；
+//!   48k/2ch 经 capsfilter 强制；TS/ES 中的 AAC 条件归一：达标直通、否则转码）；
 //! - tsdemux 动态 pad caps 是编码的最终验证；
 //! - rtspsrc 负责 DESCRIBE/SETUP/PLAY、SDP、Transport、Session/Keepalive；
 //!   拆除时 set_state(NULL) 触发 TEARDOWN；
@@ -368,60 +368,16 @@ impl NormalizedPipeline {
             .expect("aacparse_aacout src pad")
             .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
 
-        // AAC 分支决策：aacparse_ts 解析出首个 ADTS 头后在 src pad 上设置
-        // 协商 caps（含 base-profile/rate/channels）。达标（AAC-LC 48k/2ch）
-        // → 直通汇入 funnel_a；否则 → 喂给 avdec_aac 走上方转码链。
-        // 注意：决策只会发生一次（AAC caps 可能重设，须防重复链接）。
-        {
-            let shared_aac = Arc::clone(&shared);
-            let funnel_a_el = funnel_a.clone();
-            let avdec_aac_sink = avdec_aac
-                .static_pad("sink")
-                .expect("avdec_aac sink pad");
-            aacparse_ts
+        // AAC 分支决策（TS 与 ES 路径共用，见 install_aac_branch_decision）
+        install_aac_branch_decision(
+            &aacparse_ts
                 .static_pad("src")
-                .expect("aacparse_ts src pad")
-                .connect_notify(Some("caps"), move |pad, _| {
-                    let Some(caps) = pad.current_caps() else {
-                        return;
-                    };
-                    let mut state = shared_aac.lock().expect("链接状态锁中毒");
-                    if state.aac_branch_decided {
-                        return;
-                    }
-                    let Some(s) = caps.structure(0) else {
-                        return;
-                    };
-                    // 达标判定：AAC-LC / 48kHz / 立体声。字段缺失按未达标
-                    // 处理（转码兜底是安全默认）。ADTS 的 profile 字段理论
-                    // 上不排除"LC 核心 + 隐式 SBR"的 HE-AAC 伪装成 LC，但
-                    // caps 声明 48k 输出率的情形与之罕见共存，按 caps 判定。
-                    let conforming = s.name() == "audio/mpeg"
-                        && s.get::<String>("base-profile").as_deref() == Ok("lc")
-                        && s.get::<i32>("rate") == Ok(48000)
-                        && s.get::<i32>("channels") == Ok(2);
-                    state.aac_branch_decided = true;
-                    let result = if conforming {
-                        match funnel_a_el.request_pad_simple("sink_%u") {
-                            Some(dp) => pad.link(&dp).map(|_| ()),
-                            None => Err(gst::PadLinkError::WrongHierarchy),
-                        }
-                    } else {
-                        pad.link(&avdec_aac_sink).map(|_| ())
-                    };
-                    match result {
-                        Ok(()) => tracing::info!(
-                            "AAC-in-TS 分支决策: {} ({caps})",
-                            if conforming { "直通" } else { "转码归一" }
-                        ),
-                        Err(e) => {
-                            state.error = Some(ProductionError::PipelineBuild(format!(
-                                "AAC 分支链接失败: {e:?}"
-                            )));
-                        }
-                    }
-                });
-        }
+                .expect("aacparse_ts src pad"),
+            &shared,
+            &funnel_a,
+            &avdec_aac,
+            "AAC-in-TS",
+        );
 
         // 视频入口按源头接线；音频出口已统一收敛到 funnel_a：
         // - RTP：queue_video → h264parse
@@ -455,7 +411,13 @@ impl NormalizedPipeline {
                         .parse::<gst::Caps>()
                         .expect("ES AU caps"),
                 );
-                // ES 音频直 copy：AAC 不转码（仅 parse 规整为 ADTS 供 mpegtsmux）
+                // ES 音频条件归一（与 TS 路径同一机制）。rtpmp4gdepay 输出
+                // raw AAC（非 ADTS）：aacparse_es 必须在协商前就知道下游要
+                // ADTS 才会转换格式，因此 aacparse_es → adts_filter 静态预链接；
+                // 决策点放在 queue_es_audio.src（caps 已是 ADTS 且字段齐全）。
+                // queue_es_audio 的必要性：hlssink2 聚合器在视频首帧前不消费
+                // 音频，无 queue 时反压直达 rtspsrc（单线程顺序推 pad）→
+                // 视频首帧永远到不了（同 TS 路径的活锁机理）。
                 let aacparse_es = make_element("aacparse")?;
                 let adts_filter = make_element("capsfilter")?;
                 adts_filter.set_property(
@@ -464,7 +426,18 @@ impl NormalizedPipeline {
                         .parse::<gst::Caps>()
                         .expect("adts caps"),
                 );
-                pipeline.add_many([&h264parse_es, &es_au_filter, &funnel_v, &aacparse_es, &adts_filter])?;
+                let queue_es_audio = make_element("queue")?;
+                queue_es_audio.set_property("max-size-buffers", 0u32);
+                queue_es_audio.set_property("max-size-time", 0u64);
+                queue_es_audio.set_property("max-size-bytes", 32u32 * 1024 * 1024);
+                pipeline.add_many([
+                    &h264parse_es,
+                    &es_au_filter,
+                    &funnel_v,
+                    &aacparse_es,
+                    &adts_filter,
+                    &queue_es_audio,
+                ])?;
 
                 h264parse_es
                     .static_pad("src")
@@ -490,7 +463,16 @@ impl NormalizedPipeline {
                 adts_filter
                     .static_pad("src")
                     .expect("adts_filter src pad")
-                    .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
+                    .link(&queue_es_audio.static_pad("sink").expect("queue_es_audio sink"))?;
+                install_aac_branch_decision(
+                    &queue_es_audio
+                        .static_pad("src")
+                        .expect("queue_es_audio src pad"),
+                    &shared,
+                    &funnel_a,
+                    &avdec_aac,
+                    "AAC-ES",
+                );
 
                 // 兜底 fakesink：rtspsrc 不支持/忽略的 pad 也必须被链接，
                 // 否则 rtspsrc 推数据到未链接 pad 会以 NOT_LINKED 总线错误
@@ -594,6 +576,28 @@ impl NormalizedPipeline {
 
                 let depay_sink = depay.static_pad("sink").expect("depay sink pad");
                 let depay_src = depay.static_pad("src").expect("depay src pad");
+                // ES 视频 SPS 门控（同 TS 路径）：rtph264depay 输出逐 NAL buffer
+                // （alignment=nal），h264parse_es 同样存在"首 buffer 无 SPS 永久
+                // 停滞"缺陷。rtph264depay 在首个 IDR 前也会输出非 IDR 的 NAL，
+                // 这里丢弃首个含 SPS 的 buffer 之前的所有帧。
+                if branch == "es-video" {
+                    let shared_gate = Arc::clone(&shared_cb);
+                    let _ = depay_src.add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                        let has_sps = info
+                            .buffer()
+                            .map(|b| buffer_contains_sps(&b))
+                            .unwrap_or(false);
+                        let mut st = shared_gate.lock().expect("链接状态锁中毒");
+                        if !st.ts_video_sps_seen {
+                            if !has_sps {
+                                return gstreamer::PadProbeReturn::Drop;
+                            }
+                            st.ts_video_sps_seen = true;
+                            tracing::info!("ES 视频 SPS 门控放行: 首个含 SPS 的 NAL");
+                        }
+                        gstreamer::PadProbeReturn::Ok
+                    });
+                }
                 let linked = pad.link(&depay_sink).is_ok()
                     && match branch {
                         "ts" => depay_src.link(&demux_sink).is_ok(),
@@ -876,6 +880,71 @@ impl NormalizedPipeline {
 /// 文本匹配；该失败的后果仅是旧分片残留（m3u8 已不引用），对播放无影响。
 fn is_fragment_delete_failure(text: &str) -> bool {
     text.contains("Failed to delete fragment file")
+}
+
+/// AAC caps 是否满足统一输出规格（AAC-LC / 48kHz / 立体声）。
+///
+/// 字段缺失按未达标处理（转码兜底是安全默认）。ADTS 的 profile 字段理论
+/// 上不排除"LC 核心 + 隐式 SBR"的 HE-AAC 伪装成 LC，但 caps 声明 48k
+/// 输出率的情形与之罕见共存，按 caps 判定。
+fn aac_caps_conforming(s: &gst::StructureRef) -> bool {
+    s.name() == "audio/mpeg"
+        && s.get::<String>("base-profile").as_deref() == Ok("lc")
+        && s.get::<i32>("rate") == Ok(48000)
+        && s.get::<i32>("channels") == Ok(2)
+}
+
+/// 安装 AAC 条件归一决策（TS 与 ES 路径共用）。
+///
+/// `src_pad` 是决策点的 src pad（aacparse 或其后的 queue）：caps 到达后
+/// 判定——达标 → 直通汇入 `funnel_a`（request pad）；否则 → 喂给
+/// `transcode_sink`（avdec_aac）走转码链归一。决策只发生一次（caps 可能
+/// 重设，须防重复链接）；链接失败经共享状态转为主循环错误。
+fn install_aac_branch_decision(
+    src_pad: &gst::Pad,
+    shared: &Arc<Mutex<SharedLinkState>>,
+    funnel_a: &gst::Element,
+    transcode_sink: &gst::Element,
+    label: &'static str,
+) {
+    let shared_aac = Arc::clone(shared);
+    let funnel_a_el = funnel_a.clone();
+    let transcode_sink_pad = transcode_sink
+        .static_pad("sink")
+        .expect("avdec_aac sink pad");
+    src_pad.connect_notify(Some("caps"), move |pad, _| {
+        let Some(caps) = pad.current_caps() else {
+            return;
+        };
+        let mut state = shared_aac.lock().expect("链接状态锁中毒");
+        if state.aac_branch_decided {
+            return;
+        }
+        let Some(s) = caps.structure(0) else {
+            return;
+        };
+        let conforming = aac_caps_conforming(&s);
+        state.aac_branch_decided = true;
+        let result = if conforming {
+            match funnel_a_el.request_pad_simple("sink_%u") {
+                Some(dp) => pad.link(&dp).map(|_| ()),
+                None => Err(gst::PadLinkError::WrongHierarchy),
+            }
+        } else {
+            pad.link(&transcode_sink_pad).map(|_| ())
+        };
+        match result {
+            Ok(()) => tracing::info!(
+                "{label} 分支决策: {} ({caps})",
+                if conforming { "直通" } else { "转码归一" }
+            ),
+            Err(e) => {
+                state.error = Some(ProductionError::PipelineBuild(format!(
+                    "{label} 分支链接失败: {e:?}"
+                )));
+            }
+        }
+    });
 }
 
 /// H.264 byte-stream AU 是否含 SPS NAL（type 7）。
