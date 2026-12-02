@@ -19,7 +19,7 @@ cargo build --release                # 发布构建（thin LTO）
 - 前置条件见 [ENVIRONMENT.md](ENVIRONMENT.md)。
 - `build.rs` **定向复制** GStreamer DLL 到 `target/<profile>/`：
   - 插件：白名单（代码实际使用的元素 + rtspsrc/hlssink2 运行时隐含
-    依赖 + 测试模拟源元件，`PLUGIN_ALLOWLIST` 共 20 个），天然排除
+    依赖 + 测试模拟源元件，`PLUGIN_ALLOWLIST` 共 21 个），天然排除
     残缺的 `gstpython.dll`（堆损坏根因，见已知问题 1）；
   - bin 运行时库：以 zapit 直接链接的 gst 核心库 + 白名单插件的
     **PE 导入表依赖闭包**计算子集（数量随 GStreamer 安装的导入表
@@ -166,8 +166,16 @@ cargo test --workspace
 3. **联调环境**：共享组播组（如 `239.61.4.176:1025`）上可能同时存在
    现网真实流——本地模拟发送端必须使用独立组播组或单播地址，否则两路
    TS 交织导致解析混乱。
-4. **播放期间周期性 `GLib-GObject-CRITICAL`（非致命，待定位）**：
-   stderr 周期出现 `g_object_set: assertion 'G_IS_OBJECT (object)'
-   failed`，频率与分片切换一致（约每分片一次；好源同样出现，进程与
-   播放不受影响）。疑似 hlssink2/splitmuxsink 分片切换路径或消费侧
-   的既有问题，与生产核心修复无关；待有空闲时定位。
+4. **播放期间周期性 `GLib-GObject-CRITICAL`——根因已定位并修复
+   （gstgio.dll 未入白名单）**：hlssink2 内部 sink 由运行时按名创建
+   `giostreamsink`（宿主 `gstgio.dll`，创建结果不检查返回值）；白名单
+   缺失该插件时创建得到 NULL，每个分片开始时 splitmuxsink 发射
+   `format-location`，hlssink2 的处理器对 NULL 调
+   `g_object_set(sink->giostreamsink, "stream", …)` → 每分片一次
+   CRITICAL（非致命）。两层上游回退兜住了功能：splitmuxsink 改用默认
+   multifilesink + location 模板写出，播放不受影响——但此前全部分片
+   实际走的是这条回退路径而非 hlssink2 设计的 giostreamsink 路径。
+   取证：cdb 在 `g_logv` 上挂 CRITICAL 条件断点抓调用栈（三次同栈，
+   object=NULL），gst-inspect 定向插件路径确认元素缺失，A/B 单变量
+   （同一探针同一源，仅切换插件目录）复现/消除。修复：白名单加入
+   `gstgio.dll`（其 gio/gmodule 运行时依赖由 DLL 闭包自动带出）。

@@ -48,6 +48,9 @@ const PLUGIN_ALLOWLIST: &[&str] = &[
     "gstaudioconvert.dll",  // audioconvert
     "gstaudioresample.dll", // audioresample
     "gsthls.dll",           // hlssink2
+    "gstgio.dll",           // giostreamsink（hlssink2 内部 sink，按名创建；缺失时
+                            // 创建失败为 NULL，每分片触发 GLib-GObject-CRITICAL
+                            // 并退化为 splitmuxsink 默认 multifilesink 写出路径）
     "gsttypefindfunctions.dll", // typefind（媒体探测基础设施，兜底）
     "gstmpegtsmux.dll",     // mpegtsmux（splitmuxsink 内部按名创建）
     "gstmultifile.dll",     // splitmuxsink
