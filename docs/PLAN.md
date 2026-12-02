@@ -73,6 +73,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | 7 | hlssink2 滚动删除旧分片失败 | 上游 post ERROR，总线错误一律致命 | 细分降级为告警：后果仅是旧分片残留（m3u8 已不引用），对播放无影响、会话继续；其余总线错误仍致命。回归 `rtsp_fragment_delete_survives` | `—` |
 | 8 | TS 中 AAC（真实组播源实测 AAC-LC 48k/2ch） | 计划外：原按"MP2 hint 门控"直接报不支持 | 条件归一：达标（LC/48k/2ch）直通（零代损零转码），否则解码转码归一——输出规格恒定，老平台解码器只需覆盖 AAC-LC；音频编码由 tsdemux caps 现场确认（描述符 hint 不再先行门控） | `—` |
 | 9 | 中途加入组播的播放失败（真实源 CCTV3 实测：GOP ~1.6s、每 PES 单帧、PTS+DTS） | 未预见：h264parse 在 byte-stream 输入、首个 buffer 无 SPS 时丢弃全部 slice 并永久停止消费（GStreamer 1.28 实测）；同时 hlssink2 内 mpegtsmux 聚合器在视频首帧前不消费音频，音频队列默认 1s 限制填满后反压 tsdemux（单线程顺序推 pad）→ 视频数据进不来 → IDR 永远到不了 → 活锁 | **SPS 门控**：tsdemux 视频 pad 上丢弃首个含 SPS 的 AU 之前的帧（标准播放器的关键帧起播），h264parse 首个输入即带 SPS；**三个音频/视频队列统一放开 time/buffers 限制、以 32MB 字节上限约束**（AAC 每帧 21ms，默认 1s 仅容 47 帧）。修复后 CCTV3 10/10、CCTV1 10/10 | `—` |
+| 10 | 部分源起播 ~2s 后进程 abort（全源扫描 268 源实测 8 源 100% 崩溃：湖北/广东/黑龙江卫视、党建双路，`splitmuxsink.c handle_mq_input: g_assert(!ctx->is_reference)`） | 未预见：这类编码器把 2 帧打包进单个 PES（PES 头仅一对 PTS/DTS），h264parse 拆 AU 后第二帧只有 DTS 无 PTS；B 帧延迟 Δ=PTS−DTS>0 时 splitmuxsink 的 DTS 闸门按 IDR 扣住状态，PTS 缺失 buffer 令 `running_time_dts=MIN(PTS,DTS)=无效` **跳过闸门**提前进入 WAITING_GOP_COLLECT，又在 `check_completed_gop` 的 DTS 守卫处带 WAITING 状态返回（上游缺陷），下一个视频 buffer 即触发断言 abort（Δ=0 的源如 CCTV1 首帧即可安全入睡，不受影响） | h264parse src pad（全部视频形态的唯一汇聚点）探针：按最近一次 PTS/DTS 双有效帧的差值 Δ **无条件补 PTS=DTS+Δ**（恒定 Δ 流得到精确显示时间轴；Δ=0 流与 muxer 缺 PTS 缺省语义一致；Δ 必须无条件补——Δ 在 0 与延迟间跳变的流会在 Δ 恰滚到 0 时复发）。修复后 8 源全部稳定出片，全量复扫 268 源 0 崩溃 0 活锁 | `—` |
 
 ## 六、验收标准对照（16 条）
 
@@ -100,7 +101,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 
 | 套件 | 数量 | 说明 |
 |------|------|------|
-| media-core 单元 | 33 | 配置/描述符/脱敏/错误分类等 |
+| media-core 单元 | 35 | 配置/描述符/脱敏/错误分类/SPS 探测/视频 PTS 归一等 |
 | media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
 | 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |

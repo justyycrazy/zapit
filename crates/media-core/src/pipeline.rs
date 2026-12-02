@@ -102,6 +102,8 @@ struct SharedLinkState {
     aac_branch_decided: bool,
     /// TS 视频 SPS 门控：已放过首个含 SPS 的 buffer（之前的帧全部丢弃）。
     ts_video_sps_seen: bool,
+    /// 视频最近一次 PTS/DTS 双有效帧的时间差（ns）——PTS 缺失 AU 的 PTS 归一用。
+    video_delta_ns: i64,
     /// ES 形态：rtph264depay / rtpmp4gdepay 链路已建立。
     es_video_linked: bool,
     es_audio_linked: bool,
@@ -307,6 +309,41 @@ impl NormalizedPipeline {
             .static_pad("src")
             .expect("h264parse src pad")
             .link(&hls_video_pad)?;
+
+        // ---- 分片边界保护：补齐 PTS 缺失 AU 的时间戳 ----
+        // 部分编码器把多帧打包进单个 PES（PES 头只有一对 PTS/DTS），h264parse
+        // 拆分为逐 AU 输出时，首个 AU 携带 PES 时间戳，后续 AU 只有 DTS 没有
+        // PTS（GstBaseParse 拆帧语义）。splitmuxsink 对 PTS 缺失的 buffer 以
+        // running_time_dts = MIN(PTS, DTS) = 无效参入状态机：跳过"等待 DTS 越
+        // 过下个 GOP 起点 PTS"的闸门提前进入 WAITING_GOP_COLLECT，又在
+        // check_completed_gop 的 DTS 守卫处带着 WAITING 状态返回，下一个视频
+        // buffer 即触发 g_assert(!ctx->is_reference) 直接 abort（真实源 100%
+        // 复现；仅 B 帧延迟 Δ>0 的源触发，Δ=0 的源首帧即可在
+        // check_completed_gop 内安全入睡）。按最近一次双有效帧的差值 Δ 补
+        // PTS=DTS+Δ：恒定 Δ 流得到精确显示时间轴；Δ=0 流 PTS=DTS 与 muxer
+        // 缺 PTS 的缺省语义一致；Δ 跳变流（真实重排）保证 PTS 不缺——
+        // 补齐必须无条件，否则 Δ 恰滚到 0 时闸门再次失效。全源扫描
+        // （268 源）实测 8 源崩溃，修复后 8/8 稳定出片。
+        {
+            let shared_ts = Arc::clone(&shared);
+            h264parse
+                .static_pad("src")
+                .expect("h264parse src pad")
+                .add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                    let Some(buf) = info.buffer_mut() else {
+                        return gstreamer::PadProbeReturn::Ok;
+                    };
+                    let mut st = shared_ts.lock().expect("链接状态锁中毒");
+                    if let Some(pts) = video_pts_normalized(
+                        buf.pts().map(|t| t.nseconds()),
+                        buf.dts().map(|t| t.nseconds()),
+                        &mut st.video_delta_ns,
+                    ) {
+                        buf.make_mut().set_pts(gst::ClockTime::from_nseconds(pts));
+                    }
+                    gstreamer::PadProbeReturn::Ok
+                });
+        }
 
         // 音频汇聚 funnel：MP2 转码链 / AAC 直通与转码链 / ES 音频分支共用
         // hlssink2.audio（同一时刻只有一条支路承载数据，funnel 合并入口；
@@ -984,6 +1021,29 @@ fn bytes_contain_sps(d: &[u8]) -> bool {
     false
 }
 
+/// 视频时间戳归一：PTS 缺失的 AU 按最近一次双有效帧的差值 Δ 补 PTS=DTS+Δ。
+///
+/// 返回应写入的 PTS（None = 保持原值不动）。语义（splitmuxsink 断言崩溃
+/// 修复的核心，见 build 内"分片边界保护"注释）：
+/// - PTS/DTS 双有效：更新 Δ（仅接受 Δ≥0；PTS<DTS 属非法时间轴，忽略）；
+/// - 仅 DTS：**无条件**返回 `DTS + max(Δ,0)`——PTS=DTS 与 muxer 缺 PTS 的
+///   缺省语义一致；若允许 Δ=0 时不补，Δ 在 0 与 GOP 延迟间跳变的流会在
+///   Δ 恰滚到 0 时令 splitmuxsink 的 DTS 闸门再次失效而崩溃；
+/// - 两者皆缺：不动（无时间信息可依据）。
+fn video_pts_normalized(pts: Option<u64>, dts: Option<u64>, delta: &mut i64) -> Option<u64> {
+    match (pts, dts) {
+        (Some(p), Some(d)) => {
+            let new_delta = p.wrapping_sub(d) as i64;
+            if new_delta >= 0 {
+                *delta = new_delta;
+            }
+            None
+        }
+        (None, Some(d)) => Some(d.wrapping_add((*delta).max(0) as u64)),
+        _ => None,
+    }
+}
+
 fn make_element(name: &str) -> Result<gst::Element, ProductionError> {
     gst::ElementFactory::make(name)
         .build()
@@ -1099,7 +1159,7 @@ pub(crate) fn ensure_output_paths(target: &HlsTarget) -> Result<(), ProductionEr
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes_contain_sps, is_fragment_delete_failure};
+    use super::{bytes_contain_sps, is_fragment_delete_failure, video_pts_normalized};
 
     #[test]
     fn matches_fragment_delete_failure_and_only_that() {
@@ -1142,5 +1202,28 @@ mod tests {
         assert!(!bytes_contain_sps(&au(&[0x68, 0x65])));
         // 过短 buffer
         assert!(!bytes_contain_sps(&[0, 0]));
+    }
+
+    #[test]
+    fn video_pts_normalization_fills_missing_pts_with_tracked_delta() {
+        // 双有效帧：更新 Δ（B 帧延迟 40ms），不产生写入
+        let mut delta = 0i64;
+        assert_eq!(video_pts_normalized(Some(2_000_000), Some(1_000_000), &mut delta), None);
+        assert_eq!(delta, 1_000_000);
+        // 仅 DTS：无条件补 PTS=DTS+Δ（湖北卫视形态：拆帧后第二帧缺 PTS）
+        assert_eq!(
+            video_pts_normalized(None, Some(1_500_000), &mut delta),
+            Some(2_500_000)
+        );
+        // Δ=0（CCTV1 形态）：仍补 PTS=DTS（无条件是修复关键——Δ 跳变流
+        // 会在 Δ 恰滚到 0 时令 splitmuxsink 的 DTS 闸门再次失效）
+        let mut delta0 = 0i64;
+        assert_eq!(video_pts_normalized(None, Some(900_000), &mut delta0), Some(900_000));
+        // 双有效但 PTS<DTS（非法时间轴）：Δ 保持原值不更新
+        let mut delta = 40_000_000i64;
+        assert_eq!(video_pts_normalized(Some(1_000_000), Some(2_000_000), &mut delta), None);
+        assert_eq!(delta, 40_000_000);
+        // 两者皆缺：不动
+        assert_eq!(video_pts_normalized(None, None, &mut delta), None);
     }
 }

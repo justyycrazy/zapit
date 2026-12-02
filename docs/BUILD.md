@@ -166,3 +166,8 @@ cargo test --workspace
 3. **联调环境**：共享组播组（如 `239.61.4.176:1025`）上可能同时存在
    现网真实流——本地模拟发送端必须使用独立组播组或单播地址，否则两路
    TS 交织导致解析混乱。
+4. **播放期间周期性 `GLib-GObject-CRITICAL`（非致命，待定位）**：
+   stderr 周期出现 `g_object_set: assertion 'G_IS_OBJECT (object)'
+   failed`，频率与分片切换一致（约每分片一次；好源同样出现，进程与
+   播放不受影响）。疑似 hlssink2/splitmuxsink 分片切换路径或消费侧
+   的既有问题，与生产核心修复无关；待有空闲时定位。
