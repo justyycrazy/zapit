@@ -677,11 +677,15 @@ impl NormalizedPipeline {
                         .debug()
                         .map(|d| d.to_string())
                         .unwrap_or_else(|| "-".into());
-                    return Err(ProductionError::PipelineRuntime(format!(
-                        "{} [{}]",
-                        err.error(),
-                        dbg
-                    )));
+                    let text = format!("{} [{}]", err.error(), dbg);
+                    // hlssink2 滚动删除旧分片失败（如被杀毒/索引瞬时占用）：
+                    // 后果仅是旧分片残留（m3u8 已不引用），对播放无影响——
+                    // 降级为告警、会话继续；其余总线错误仍致命
+                    if is_fragment_delete_failure(&text) {
+                        tracing::warn!("hlssink2 旧分片删除失败（降级，会话继续）: {text}");
+                        continue;
+                    }
+                    return Err(ProductionError::PipelineRuntime(text));
                 }
                 MessageView::Eos(..) => {
                     return Err(ProductionError::PipelineRuntime("EOS".into()));
@@ -701,6 +705,12 @@ impl NormalizedPipeline {
         let _ = self.pipeline.set_state(gst::State::Null);
         // 迟到的总线消息随对象销毁释放。
     }
+}
+
+/// hlssink2 滚动删除旧分片失败的错误特征。上游无结构化错误码，只能按
+/// 文本匹配；该失败的后果仅是旧分片残留（m3u8 已不引用），对播放无影响。
+fn is_fragment_delete_failure(text: &str) -> bool {
+    text.contains("Failed to delete fragment file")
 }
 
 fn make_element(name: &str) -> Result<gst::Element, ProductionError> {
@@ -814,4 +824,23 @@ pub(crate) fn ensure_output_paths(target: &HlsTarget) -> Result<(), ProductionEr
         return Err(ProductionError::HlsOutput("会话目录不存在（已省略具体路径）".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_fragment_delete_failure;
+
+    #[test]
+    fn matches_fragment_delete_failure_and_only_that() {
+        let sample = "Failed to delete fragment file 'C:\\x\\seg00000.ts': \
+                      Error removing file: Invalid argument. \
+                      [../ext/hls/gsthlssink2.c(483): gst_hls_sink2_handle_message ()]";
+        assert!(is_fragment_delete_failure(sample));
+        assert!(!is_fragment_delete_failure(
+            "Internal data stream error. [gstbasesrc.c]"
+        ));
+        assert!(!is_fragment_delete_failure(
+            "Failed to write fragment file 'C:\\x\\seg00006.ts' [gsthlssink2.c]"
+        ));
+    }
 }

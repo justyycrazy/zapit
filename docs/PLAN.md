@@ -65,6 +65,7 @@ avdec_mp2float→avenc_aac 转码，AAC 源直通（直 copy，参数随源）�
 | 4 | 状态机相位 | ResolvingSource/BuildingPipeline/Ready 独立相位 | 合并进 Connecting/ProbingPayload/Loading；新增 Error 相位 | `894fd5f` |
 | 5 | 重连耗尽语义 | "进入明确错误状态" | 回 Idle + `error` 字段呈现（UI 红字），可从 Idle 直接重启 | `894fd5f`，测试按现状锁定 |
 | 6 | 动态 pad 链接 | 未预见细节 | pad-added 回调内同步链接（异步决策 → NOT_LINKED）；动态管线停在 PAUSED 等数据流后再确认 PLAYING | 阶段 2/3 |
+| 7 | hlssink2 滚动删除旧分片失败 | 上游 post ERROR，总线错误一律致命 | 细分降级为告警：后果仅是旧分片残留（m3u8 已不引用），对播放无影响、会话继续；其余总线错误仍致命。回归 `rtsp_fragment_delete_survives` | `—` |
 
 ## 六、验收标准对照（16 条）
 
@@ -92,10 +93,10 @@ avdec_mp2float→avenc_aac 转码，AAC 源直通（直 copy，参数随源）�
 
 | 套件 | 数量 | 说明 |
 |------|------|------|
-| media-core 单元 | 32 | 配置/描述符/脱敏/错误分类等 |
-| media-core `tests/rtsp.rs` | 11 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
+| media-core 单元 | 33 | 配置/描述符/脱敏/错误分类等 |
+| media-core `tests/rtsp.rs` | 12 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
-| 门控回归记录 | 12/12 | 2026-12-01 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归与 48k/2ch 规格归一化回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
+| 门控回归记录 | 13/13 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
 | hls-runtime 单元 | 6 | 会话/令牌/就绪检测 |
 | windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |

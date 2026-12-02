@@ -33,6 +33,7 @@ TESTS=(
   rtsp_connect_refused
   rtsp_es_h264_aac_full_chain
   rtsp_es_multislice_au_alignment
+  rtsp_fragment_delete_survives
   rtsp_h264_es_reported_unsupported
   rtsp_mp2_44100_mono_normalized
   rtsp_play_no_media_times_out

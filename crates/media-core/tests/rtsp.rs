@@ -15,6 +15,7 @@
 //! - 401 认证失败 → AuthFailed 分类（独立凭据输入）
 //! - 多 slice ES AU 对齐回归（x264enc sliced-threads，锁定 ad2df18）
 //! - 规格归一化回归（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）
+//! - 稳健性回归：hlssink2 旧分片删除失败 → 降级为告警，会话存活
 //! - 认证失败（假服务器始终 401）
 //!
 //! 真实 RTSP 服务测试须在获得确认后单独进行。
@@ -488,6 +489,113 @@ fn rtsp_mp2_44100_mono_normalized() {
     let _ = std::fs::remove_dir_all(&dir);
     loop_.quit();
     eprintln!("PASS: 44.1k/单声道 MP2 → AAC 48k/立体声（规格归一化）");
+}
+
+// ==================== 稳健性：分片删除失败不杀会话 ====================
+
+#[cfg(windows)]
+#[test]
+fn rtsp_fragment_delete_survives() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_fragment_delete_survives（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH);
+    let dir = std::env::temp_dir().join(format!("zapit-rtsp-delfail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut running = false;
+    let mut failed = None;
+    wait_events(&handle, deadline, |ev| match ev {
+        ProductionEvent::Running => {
+            running = true;
+            true
+        }
+        ProductionEvent::Failed(e) => {
+            failed = Some(e.clone());
+            true
+        }
+        _ => false,
+    });
+    assert!(running, "未达 Running: {failed:?}");
+
+    let ready_at = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ready_at && !hls_ready(&dir) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(hls_ready(&dir), "HLS 未就绪");
+
+    // 以"允许读写、不允许删除"的共享模式持有最旧分片——等价于
+    // 杀毒/索引器在滚动删除时刻的瞬时占用（Rust std 默认共享含
+    // DELETE，须显式收紧才能复现删除失败）
+    let oldest = dir.join("seg00000.ts");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&oldest)
+        .expect("打开最旧分片（占用句柄）");
+
+    // 跨过滚动删除触发点：seg00006 出现意味着 seg00005 已收尾、
+    // 对 seg00000 的删除尝试必然已发生。断言会话未被误杀、持续产出
+    let window = Instant::now() + Duration::from_secs(35);
+    let mut failed_during_window = None;
+    while Instant::now() < window {
+        match handle.events.try_recv() {
+            Ok(ProductionEvent::Failed(e)) => {
+                failed_during_window = Some(e);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+        if dir.join("seg00006.ts").exists() {
+            break;
+        }
+    }
+    drop(holder);
+    assert!(
+        failed_during_window.is_none(),
+        "分片删除失败被误判为致命错误: {:?}",
+        failed_during_window
+    );
+    assert!(
+        oldest.exists(),
+        "seg00000 已被删除——未真正复现删除失败，降级路径未被覆盖"
+    );
+    assert!(
+        dir.join("seg00005.ts").exists(),
+        "滚动删除窗口内未产出第 6 片，会话疑似停滞"
+    );
+
+    handle.stop();
+    let stop_deadline = Instant::now() + Duration::from_secs(15);
+    let mut stopped = false;
+    while Instant::now() < stop_deadline {
+        match handle.events.try_recv() {
+            Ok(ProductionEvent::Stopped) => {
+                stopped = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(stopped, "停止后未收到 Stopped");
+    handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+    loop_.quit();
+    eprintln!("PASS: 旧分片删除失败降级为告警，会话存活并持续产出");
 }
 
 // ==================== 正路径：TCP 成功 → 全链 ====================
