@@ -1,6 +1,7 @@
 //! SourceDescriptor：探测完成的源描述；NormalizationPlan：标准化为统一 HLS 的计划。
 //!
-//! 当前两条计划：MPEG-TS 中的 H.264（直拷）+ MP2（解码→AAC-LC）；
+//! 当前三条计划：MPEG-TS 中的 H.264（直拷）+ MP2（解码→AAC-LC）；
+//! MPEG-TS 中的 H.264 + AAC（达标 AAC-LC 48k/2ch 直通，否则转码归一）；
 //! RTSP 直推 ES 的 H.264 + AAC（AAC 直 copy）。
 //! 新格式 = 新 Prober + 新 Descriptor 变体 + 新 Plan（静态注册表扩展点）。
 
@@ -15,7 +16,7 @@ pub enum VideoCodec {
 pub enum AudioCodec {
     /// MPEG-1/2 Audio Layer II（源格式），输出侧转 AAC-LC。
     Mp2,
-    /// AAC（源已是 AAC 时不转码）。
+    /// AAC（达标 AAC-LC 48k/2ch 直通；未达标解码转码归一）。
     Aac,
 }
 
@@ -69,13 +70,17 @@ impl Default for HlsOutputSpec {
 
 /// 标准化计划：由 Descriptor 派生的管线构建说明。
 ///
-/// 当前两条计划（静态注册表）：H264 copy + MP2→AAC-LC 转码；H264 copy +
-/// AAC 直 copy（RTSP ES）。`plan_for` 是注册表入口：不认识的 Descriptor
-/// 返回错误（不猜测）。
+/// 当前三条计划（静态注册表）：H264 copy + MP2→AAC-LC 转码；H264 copy +
+/// TS 中 AAC 条件归一（达标直通、否则转码）；H264 copy + AAC 直 copy
+/// （RTSP ES）。`plan_for` 是注册表入口：不认识的 Descriptor 返回错误
+/// （不猜测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalizationPlan {
     /// H.264 直拷 + MP2 解码转 AAC-LC + hlssink2（RTP/MPEG-TS 路径）。
     H264CopyMp2ToAac,
+    /// H.264 直拷 + TS 中 AAC 条件归一：达标（AAC-LC 48k/2ch）直通，
+    /// 否则解码转码归一（RTP/RTSP MPEG-TS 路径，caps 驱动分支）。
+    H264CopyAacTs,
     /// H.264 直拷 + AAC 直 copy + hlssink2（RTSP H.264+AAC ES 路径）。
     H264CopyAacPassthrough,
 }
@@ -85,14 +90,12 @@ pub fn plan_for(descriptor: &SourceDescriptor) -> Result<NormalizationPlan, crat
         (VideoCodec::H264, AudioCodec::Mp2, "mpeg-ts-in-rtp") => {
             Ok(NormalizationPlan::H264CopyMp2ToAac)
         }
+        (VideoCodec::H264, AudioCodec::Aac, "mpeg-ts-in-rtp") => {
+            Ok(NormalizationPlan::H264CopyAacTs)
+        }
         (VideoCodec::H264, AudioCodec::Aac, "rtp-es-rtsp") => {
             Ok(NormalizationPlan::H264CopyAacPassthrough)
         }
-        (VideoCodec::H264, AudioCodec::Aac, "mpeg-ts-in-rtp") => Err(
-            crate::ProductionError::UnsupportedAudioCodec(
-                "MPEG-TS 中的 AAC".into(),
-            ),
-        ),
         (v, a, c) => Err(crate::ProductionError::UnsupportedContainer(format!(
             "组合不支持: video={v:?}, audio={a:?}, container={c}"
         ))),

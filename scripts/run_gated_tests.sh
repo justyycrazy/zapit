@@ -28,6 +28,8 @@ if [ -d "$PWD/target/debug/gstreamer-plugins" ]; then
 fi
 
 TESTS=(
+  rtsp_aac_ts_passthrough
+  rtsp_aac_ts_transcoded
   rtsp_auth_failure
   rtsp_auto_negotiates
   rtsp_connect_refused

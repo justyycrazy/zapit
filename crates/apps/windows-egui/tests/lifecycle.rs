@@ -26,8 +26,15 @@ const ES_LAUNCH: &str = "( \
     audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
     audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
 
+/// 选一个本地空闲 TCP 端口（RTSP 控制信道监听 TCP；UDP 空闲不代表同号 TCP 空闲）。
+fn pick_free_tcp_port() -> u16 {
+    let s = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定随机 TCP 端口");
+    s.local_addr().expect("读取端口").port()
+}
+
+/// 选一个本地空闲 UDP 端口（RTP 源监听 UDP）。
 fn pick_free_udp_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定随机端口");
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定随机 UDP 端口");
     s.local_addr().expect("读取端口").port()
 }
 
@@ -197,7 +204,7 @@ fn start_rtsp(co: &mut Coordinator, port: u16, player: &mut PlayerSlot) {
 #[test]
 fn start_stop_cycles_rtsp() {
     init_test_env();
-    let port = pick_free_udp_port();
+    let port = pick_free_tcp_port();
     let loop_ = spawn_rtsp_server_on(port);
     let mut player: PlayerSlot = None;
     let mut co = Coordinator::new();
@@ -227,7 +234,7 @@ fn start_stop_cycles_rtsp() {
 #[test]
 fn switch_source_rtsp_then_latest_rtp() {
     init_test_env();
-    let rtsp_port = pick_free_udp_port();
+    let rtsp_port = pick_free_tcp_port();
     let loop_ = spawn_rtsp_server_on(rtsp_port);
     let rtp_b_port = pick_free_udp_port();
     let rtp_c_port = pick_free_udp_port();
@@ -303,7 +310,7 @@ fn reconnect_after_source_drop() {
     init_test_env();
     // 用 RTP 源模拟真实中断：drop 推流器即停 UDP 数据流，生产侧
     // receive_timeout 真实触发 Failed → 有限重连；同端口重建推流器即恢复。
-    let port = pick_free_udp_port();
+    let port = pick_free_tcp_port();
     let mut player: PlayerSlot = None;
     let mut co = Coordinator::new();
 
@@ -342,7 +349,7 @@ fn reconnect_after_source_drop() {
 #[test]
 fn reconnect_limit_then_error() {
     init_test_env();
-    let port = pick_free_udp_port();
+    let port = pick_free_tcp_port();
     let mut player: PlayerSlot = None;
     let mut co = Coordinator::new();
 

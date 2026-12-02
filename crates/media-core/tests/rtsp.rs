@@ -15,6 +15,7 @@
 //! - 401 认证失败 → AuthFailed 分类（独立凭据输入）
 //! - 多 slice ES AU 对齐回归（x264enc sliced-threads，锁定 ad2df18）
 //! - 规格归一化回归（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）
+//! - TS 中 AAC 条件归一：达标（LC/48k/2ch）直通；非达标（44.1k/单声道）转码归一
 //! - 稳健性回归：hlssink2 旧分片删除失败 → 降级为告警，会话存活
 //! - 认证失败（假服务器始终 401）
 //!
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use media_core::config::{RtspSourceConfig, SourceConfig, TransportMode};
 use media_core::error::ProductionError;
-use media_core::{HlsOutputSpec, HlsTarget, ProductionEvent, start_production};
+use media_core::{AudioCodec, HlsOutputSpec, HlsTarget, ProductionEvent, start_production};
 
 fn itest_enabled() -> bool {
     std::env::var("ZAPIT_GST_ITEST").as_deref() == Ok("1")
@@ -65,8 +66,11 @@ fn init_logging() {
     .expect("补注册 appsink 元素工厂");
 }
 
-fn pick_free_udp_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定随机端口");
+/// 选一个本地空闲端口。用 **TCP** 探测：gst-rtsp-server 监听的是 TCP
+/// 控制信道，UDP 空闲不代表同一号 TCP 空闲。pick→close→bind 之间仍有
+/// 被抢占窗口，由 `spawn_rtsp_server` 的重试兜底。
+fn pick_free_tcp_port() -> u16 {
+    let s = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定随机 TCP 端口");
     s.local_addr().expect("读取端口").port()
 }
 
@@ -85,6 +89,22 @@ const H264_ES_LAUNCH: &str = "( \
     videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
     videoconvert ! openh264enc enable-frame-skip=false bitrate=400000 ! \
     rtph264pay name=pay0 pt=96 )";
+
+/// AAC-in-TS 工厂（AAC-LC 48kHz/立体声：达标 → 直通分支）。
+const MP2T_LAUNCH_AAC: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 gop-size=25 ! \
+    h264parse config-interval=-1 ! mpegtsmux name=mux ! rtpmp2tpay name=pay0 pt=33 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! mux. )";
+
+/// 非达标 AAC-in-TS 工厂（44.1kHz/单声道 → 转码归一分支）。
+const MP2T_LAUNCH_AAC_44K_MONO: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 gop-size=25 ! \
+    h264parse config-interval=-1 ! mpegtsmux name=mux ! rtpmp2tpay name=pay0 pt=33 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=44100,channels=1 ! \
+    audioconvert ! avenc_aac bitrate=128000 ! aacparse ! mux. )";
 
 /// 44.1kHz/单声道 MP2 工厂：规格归一化回归的非 48k/非立体声输入形态。
 const MP2T_LAUNCH_44K_MONO: &str = "( \
@@ -109,7 +129,7 @@ fn spawn_rtsp_server(launch: &str) -> (u16, gstreamer::glib::MainLoop) {
         factory.set_shared(true);
         mounts.add_factory("/stream", factory);
 
-        let port = pick_free_udp_port();
+        let port = pick_free_tcp_port();
         server.set_service(&port.to_string());
 
         let main_loop = gstreamer::glib::MainLoop::new(None, false);
@@ -318,6 +338,110 @@ fn wait_events(
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
+}
+
+// ==================== TS 中 AAC：条件归一 ====================
+
+/// AAC-in-TS 全链用例骨架：跑通生产后断言描述符音频编码与输出分片规格。
+fn run_aac_ts_case(
+    case_id: &str,
+    launch: &str,
+    expect_spec: (i32, i32),
+) {
+    init_logging();
+    media_core::ensure_gstreamer().expect("gstreamer init");
+    let (port, loop_) = spawn_rtsp_server(launch);
+    let dir = std::env::temp_dir().join(format!("zapit-rtsp-{case_id}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(6)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut running = false;
+    let mut audio_codec = None;
+    let mut failed = None;
+    wait_events(&handle, deadline, |ev| match ev {
+        ProductionEvent::DescriptorReady(d) => {
+            audio_codec = Some(d.audio);
+            false
+        }
+        ProductionEvent::Running => {
+            running = true;
+            true
+        }
+        ProductionEvent::Failed(e) => {
+            failed = Some(e.clone());
+            true
+        }
+        _ => false,
+    });
+    assert!(running, "{case_id}: 未达 Running: {failed:?}");
+    assert_eq!(
+        audio_codec,
+        Some(AudioCodec::Aac),
+        "{case_id}: 描述符音频编码应为 AAC（caps 现场确认）"
+    );
+
+    let ready_at = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ready_at && !hls_ready(&dir) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(hls_ready(&dir), "{case_id}: HLS 未就绪");
+
+    handle.stop();
+    let stop_deadline = Instant::now() + Duration::from_secs(15);
+    let mut stopped = false;
+    while Instant::now() < stop_deadline {
+        match handle.events.try_recv() {
+            Ok(ProductionEvent::Stopped) => {
+                stopped = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(stopped, "{case_id}: 停止后未收到 Stopped");
+
+    let segment = last_segment(&dir).expect("无分片");
+    let (rate, channels) = probe_aac_spec(&segment)
+        .expect("分片内未解析到带 rate/channels 的音频 caps");
+    assert_eq!(
+        (rate, channels),
+        expect_spec,
+        "{case_id}: 输出音频规格不符"
+    );
+
+    handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+    loop_.quit();
+}
+
+#[test]
+fn rtsp_aac_ts_passthrough() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_aac_ts_passthrough（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    // AAC-LC 48k/2ch 源：达标 → 直通分支（输出规格与源一致）
+    run_aac_ts_case("aacts-pass", MP2T_LAUNCH_AAC, (48000, 2));
+    eprintln!("PASS: AAC-in-TS 达标源直通（描述符 AAC + 48k/2ch）");
+}
+
+#[test]
+fn rtsp_aac_ts_transcoded() {
+    if !itest_enabled() {
+        eprintln!("SKIP: rtsp_aac_ts_transcoded（未设置 ZAPIT_GST_ITEST=1）");
+        return;
+    }
+    // 44.1kHz/单声道 AAC 源：未达标 → 转码归一分支（输出必须为 48k/2ch；
+    // 若误走直通，输出将是 44100/1，断言即失败）
+    run_aac_ts_case("aacts-trans", MP2T_LAUNCH_AAC_44K_MONO, (48000, 2));
+    eprintln!("PASS: AAC-in-TS 非达标源转码归一（44100/1 → 48k/2ch）");
 }
 
 // ==================== 规格归一化回归 ====================
@@ -891,7 +1015,7 @@ fn rtsp_connect_refused() {
     }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
-    let port = pick_free_udp_port(); // 无监听者
+    let port = pick_free_tcp_port(); // 无监听者
     let dir = std::env::temp_dir().join(format!("zapit-rtsp-refused-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("建会话目录");
 

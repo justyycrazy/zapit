@@ -3,12 +3,18 @@
 //! 拓扑（共同尾部）：
 //! ```text
 //! [RTP]  appsrc(RTP) → rtpmp2tdepay ─┐
-//! [RTSP] rtspsrc（内部协商/解复用）─┤→ tsdemux ─┬─ video/x-h264 → h264parse ─┐
-//!                                    │           └─ audio/mpeg(1) → avdec_mp2float
-//!                                    │                → audioconvert → audioresample
-//!                                    │                → capsfilter(48k/2ch) → avenc_aac
-//!                                    │                → aacparse ─────┤
-//!                                    │                                      hlssink2
+//! [RTSP] rtspsrc（内部协商/解复用）─┤→ tsdemux ─┬─ video/x-h264 → h264parse ─────────┐
+//!                                    │           ├─ audio/mpeg(1)=MP2 → avdec_mp2float
+//!                                    │           │    → audioconvert → audioresample
+//!                                    │           │    → capsfilter(48k/2ch) → avenc_aac
+//!                                    │           │    → aacparse ─────────────────────┤
+//!                                    │           └─ audio/mpeg(4)=AAC → aacparse_ts：
+//!                                    │                达标(LC/48k/2ch) 直通 ────────────┤
+//!                                    │                否则 → avdec_aac → 转码链(48k/2ch)┤
+//!                                    │                                                 ↓
+//!                                    │                                              funnel_a
+//!                                    │                                                 ↓
+//!                                    │                                              hlssink2
 //! ```
 //! - 视频直拷（不解码），MP2 解码后重编码为 AAC-LC（48k/立体声/192k；
 //!   48k/2ch 经 capsfilter 强制，AAC 直通路径参数随源）；
@@ -78,7 +84,7 @@ fn sink_to_fakesink(pad_sinks: &Mutex<Vec<gst::Element>>, pad: &gst::Pad, caps_n
 /// 已完成的媒体形态（决定 Descriptor 与标准化计划）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaShape {
-    /// RTP/MPEG-TS：H.264 + MP2（TS 内解复用）。
+    /// RTP/MPEG-TS：H.264 + MP2 或 AAC（TS 内解复用，音频经 caps 确认）。
     MpegTsInRtp,
     /// RTSP ES 直推：H.264 + AAC（各自独立 RTP 流）。
     RtpEsH264Aac,
@@ -90,6 +96,12 @@ struct SharedLinkState {
     /// TS 形态：tsdemux 输出的视频/音频 pad 已链接。
     ts_video_linked: bool,
     ts_audio_linked: bool,
+    /// TS 形态：pad-added 由 caps 确认的音频编码（MP2 / AAC）。
+    ts_audio_codec: Option<AudioCodec>,
+    /// AAC-in-TS 分支决策已做出（达标直通 / 未达标转码，仅决策一次）。
+    aac_branch_decided: bool,
+    /// TS 视频 SPS 门控：已放过首个含 SPS 的 buffer（之前的帧全部丢弃）。
+    ts_video_sps_seen: bool,
     /// ES 形态：rtph264depay / rtpmp4gdepay 链路已建立。
     es_video_linked: bool,
     es_audio_linked: bool,
@@ -247,9 +259,20 @@ impl NormalizedPipeline {
         hls.set_property("target-duration", target.spec.target_duration_s as u32);
         hls.set_property("max-files", target.spec.max_files as u32);
 
-        // 动态 pad 分支的解耦队列：多分支无 queue 会导致流控互相阻塞
+        // 动态 pad 分支的解耦队列：多分支无 queue 会导致流控互相阻塞。
+        // 两个队列都必须放开 time/buffers 限制、以字节约束内存：
+        // hlssink2 内部 mpegtsmux 是聚合器，视频 pad 首帧（经 SPS 门控后
+        // 的 IDR）到达前不消费音频；音频反压经 queue_audio 回传到 tsdemux
+        // （单线程顺序推 pad）→ 视频数据进不来 → IDR 永远到不了 → 活锁
+        // （真实源实测：默认 1s 限制下 2/3 概率卡死）。32MB ≈ 8Mbps × 32s，
+        // 远大于任何 GOP；真坏流填满后照常走 PLAYING 超时报错，内存有界。
         let queue_video = make_element("queue")?;
         let queue_audio = make_element("queue")?;
+        for q in [&queue_video, &queue_audio] {
+            q.set_property("max-size-buffers", 0u32);
+            q.set_property("max-size-time", 0u64);
+            q.set_property("max-size-bytes", 32u32 * 1024 * 1024);
+        }
 
         pipeline.add_many([
             &queue_video,
@@ -285,22 +308,132 @@ impl NormalizedPipeline {
             .expect("h264parse src pad")
             .link(&hls_video_pad)?;
 
-        // 视频入口与音频出口按源头接线：
-        // - RTP：queue_video → h264parse；aacparse → hls.audio
-        // - RTSP：queue_video → funnel_v → h264parse；aacparse → funnel_a → hls.audio
-        //   （funnel 让 TS 形态与 ES 形态共用同一套 hlssink2 分支）
+        // 音频汇聚 funnel：MP2 转码链 / AAC 直通与转码链 / ES 音频分支共用
+        // hlssink2.audio（同一时刻只有一条支路承载数据，funnel 合并入口；
+        // 空闲支路不产数据，互不干扰——ES 形态已验证该模式）
+        let funnel_a = make_element("funnel")?;
+        pipeline.add(&funnel_a)?;
+        funnel_a
+            .static_pad("src")
+            .expect("funnel_a src pad")
+            .link(&hls_audio_pad)?;
+        aacparse
+            .static_pad("src")
+            .expect("aacparse src pad")
+            .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
+
+        // ---- TS 形态 AAC 音频分支（caps 驱动）----
+        // 达标（AAC-LC 48kHz/立体声）→ 直通；否则 → 本链解码转码归一。
+        // 决策点在 aacparse_ts 解析出首个 ADTS 头后的协商 caps
+        // （含 base-profile/rate/channels），在 notify::caps 内一次性决策。
+        // 队列约束同 queue_video/queue_audio（见上方说明）：AAC 每帧约
+        // 21ms，默认 1s 限制只能缓冲 ~47 帧，aggregator 等视频首帧期间
+        // 迅速填满并反压 tsdemux。
+        let queue_aac = make_element("queue")?;
+        queue_aac.set_property("max-size-buffers", 0u32);
+        queue_aac.set_property("max-size-time", 0u64);
+        queue_aac.set_property("max-size-bytes", 32u32 * 1024 * 1024);
+        let aacparse_ts = make_element("aacparse")?;
+        let avdec_aac = make_element("avdec_aac")?;
+        let audioconvert_aac = make_element("audioconvert")?;
+        let audioresample_aac = make_element("audioresample")?;
+        let capsfilter_aac = make_element("capsfilter")?;
+        capsfilter_aac.set_property(
+            "caps",
+            &"audio/x-raw,rate=(int)48000,channels=(int)2"
+                .parse::<gst::Caps>()
+                .expect("AAC 转码 caps"),
+        );
+        let avenc_aac_ts = make_element("avenc_aac")?;
+        avenc_aac_ts.set_property("bitrate", 192000i32);
+        let aacparse_aacout = make_element("aacparse")?;
+        pipeline.add_many([
+            &queue_aac,
+            &aacparse_ts,
+            &avdec_aac,
+            &audioconvert_aac,
+            &audioresample_aac,
+            &capsfilter_aac,
+            &avenc_aac_ts,
+            &aacparse_aacout,
+        ])?;
+        queue_aac.link(&aacparse_ts)?;
+        avdec_aac.link(&audioconvert_aac)?;
+        audioconvert_aac.link(&audioresample_aac)?;
+        audioresample_aac.link(&capsfilter_aac)?;
+        capsfilter_aac.link(&avenc_aac_ts)?;
+        avenc_aac_ts.link(&aacparse_aacout)?;
+        aacparse_aacout
+            .static_pad("src")
+            .expect("aacparse_aacout src pad")
+            .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
+
+        // AAC 分支决策：aacparse_ts 解析出首个 ADTS 头后在 src pad 上设置
+        // 协商 caps（含 base-profile/rate/channels）。达标（AAC-LC 48k/2ch）
+        // → 直通汇入 funnel_a；否则 → 喂给 avdec_aac 走上方转码链。
+        // 注意：决策只会发生一次（AAC caps 可能重设，须防重复链接）。
+        {
+            let shared_aac = Arc::clone(&shared);
+            let funnel_a_el = funnel_a.clone();
+            let avdec_aac_sink = avdec_aac
+                .static_pad("sink")
+                .expect("avdec_aac sink pad");
+            aacparse_ts
+                .static_pad("src")
+                .expect("aacparse_ts src pad")
+                .connect_notify(Some("caps"), move |pad, _| {
+                    let Some(caps) = pad.current_caps() else {
+                        return;
+                    };
+                    let mut state = shared_aac.lock().expect("链接状态锁中毒");
+                    if state.aac_branch_decided {
+                        return;
+                    }
+                    let Some(s) = caps.structure(0) else {
+                        return;
+                    };
+                    // 达标判定：AAC-LC / 48kHz / 立体声。字段缺失按未达标
+                    // 处理（转码兜底是安全默认）。ADTS 的 profile 字段理论
+                    // 上不排除"LC 核心 + 隐式 SBR"的 HE-AAC 伪装成 LC，但
+                    // caps 声明 48k 输出率的情形与之罕见共存，按 caps 判定。
+                    let conforming = s.name() == "audio/mpeg"
+                        && s.get::<String>("base-profile").as_deref() == Ok("lc")
+                        && s.get::<i32>("rate") == Ok(48000)
+                        && s.get::<i32>("channels") == Ok(2);
+                    state.aac_branch_decided = true;
+                    let result = if conforming {
+                        match funnel_a_el.request_pad_simple("sink_%u") {
+                            Some(dp) => pad.link(&dp).map(|_| ()),
+                            None => Err(gst::PadLinkError::WrongHierarchy),
+                        }
+                    } else {
+                        pad.link(&avdec_aac_sink).map(|_| ())
+                    };
+                    match result {
+                        Ok(()) => tracing::info!(
+                            "AAC-in-TS 分支决策: {} ({caps})",
+                            if conforming { "直通" } else { "转码归一" }
+                        ),
+                        Err(e) => {
+                            state.error = Some(ProductionError::PipelineBuild(format!(
+                                "AAC 分支链接失败: {e:?}"
+                            )));
+                        }
+                    }
+                });
+        }
+
+        // 视频入口按源头接线；音频出口已统一收敛到 funnel_a：
+        // - RTP：queue_video → h264parse
+        // - RTSP：queue_video → funnel_v → h264parse；ES 分支亦汇入
+        //   funnel_v/funnel_a（funnel 让 TS 形态与 ES 形态共用 hlssink2 分支）
         let mut rtsp_ctx: Option<RtspPadCtx> = None;
         match source {
             PipelineSource::RtpAppSrc => {
                 queue_video.link(&h264parse)?;
-                aacparse
-                    .static_pad("src")
-                    .expect("aacparse src pad")
-                    .link(&hls_audio_pad)?;
             }
             PipelineSource::Rtsp(_) => {
                 let funnel_v = make_element("funnel")?;
-                let funnel_a = make_element("funnel")?;
                 // ES 视频前置 parse + AU 对齐强制：rtph264depay 输出 alignment=nal
                 // 的逐 NAL buffer（多 slice 编码器每帧 ~4 个 slice NAL）。若不强制
                 // AU 对齐，caps 协商保持 nal 透传，产生两类故障（真实源实测）：
@@ -331,9 +464,7 @@ impl NormalizedPipeline {
                         .parse::<gst::Caps>()
                         .expect("adts caps"),
                 );
-                pipeline.add_many(
-                    [&h264parse_es, &es_au_filter, &funnel_v, &funnel_a, &aacparse_es, &adts_filter],
-                )?;
+                pipeline.add_many([&h264parse_es, &es_au_filter, &funnel_v, &aacparse_es, &adts_filter])?;
 
                 h264parse_es
                     .static_pad("src")
@@ -352,10 +483,6 @@ impl NormalizedPipeline {
                     .static_pad("src")
                     .expect("funnel_v src pad")
                     .link(&h264parse.static_pad("sink").expect("h264parse sink"))?;
-                aacparse
-                    .static_pad("src")
-                    .expect("aacparse src pad")
-                    .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
                 aacparse_es
                     .static_pad("src")
                     .expect("aacparse_es src pad")
@@ -364,10 +491,6 @@ impl NormalizedPipeline {
                     .static_pad("src")
                     .expect("adts_filter src pad")
                     .link(&funnel_a.request_pad_simple("sink_%u").expect("funnel_a sink"))?;
-                funnel_a
-                    .static_pad("src")
-                    .expect("funnel_a src pad")
-                    .link(&hls_audio_pad)?;
 
                 // 兜底 fakesink：rtspsrc 不支持/忽略的 pad 也必须被链接，
                 // 否则 rtspsrc 推数据到未链接 pad 会以 NOT_LINKED 总线错误
@@ -393,6 +516,7 @@ impl NormalizedPipeline {
         // tsdemux 动态 pad 回调使用上方已创建的 shared 状态
         let video_sink_pad = queue_video.static_pad("sink").expect("queue video sink pad");
         let audio_sink_pad = queue_audio.static_pad("sink").expect("queue audio sink pad");
+        let aac_ts_sink_pad = queue_aac.static_pad("sink").expect("queue aac sink pad");
 
         // ---- RTSP 专属：rtspsrc 动态 pad 回调（流线程，同步链接）----
         // funnel 已在上方接线：两条形态分支共用 hlssink2 分支。
@@ -513,7 +637,8 @@ impl NormalizedPipeline {
         }
 
         // pad-added 回调运行在 demux 流线程：tsdemux 创建 pad 后会立即推数据，
-        // 因此必须在回调内同步完成链接（异步决策会让 demux 推到未链接 pad → NOT_LINKED）
+        // 因此必须在回调内同步完成链接（异步决策会让 demux 推到未链接 pad → NOT_LINKED）。
+        // 音频编码由 caps 现场确认（Mp2/Aac），描述符 hint 不做先行门控。
         {
             let shared_cb = Arc::clone(&shared);
             let descriptor_cb = descriptor.clone();
@@ -528,13 +653,35 @@ impl NormalizedPipeline {
                     .and_then(|c| c.structure(0).map(|s| (s.name().to_string(), s.to_string())))
                     .unwrap_or_else(|| ("<unknown>".into(), "<unknown>".into()));
 
-                // 编码验证：与探测 hint 描述符一致性即本版规格（H.264+MP2）
+                // 编码验证：视频要求 H.264；音频编码由 caps 现场确认
                 if caps_name == "video/x-h264" {
                     if descriptor_cb.video != VideoCodec::H264 {
                         state.error = Some(ProductionError::UnsupportedVideoCodec(caps_name));
                         return;
                     }
                     if !state.ts_video_linked {
+                        // SPS 门控：h264parse 在 byte-stream 输入 + AVC 输出协商下，
+                        // 若首个 buffer 不含 SPS，会丢弃全部 slice 并永久停止消费
+                        // （即使 SPS 在 1-2 帧后随 IDR 到来也不恢复——真实源实测，
+                        // GStreamer 1.28 h264parse 缺陷）。中途加入组播的首帧几乎
+                        // 总是非 IDR，因此在 h264parse 前丢弃首个含 SPS 的 buffer
+                        // 之前的所有帧（标准播放器行为：从关键帧起播）。
+                        let shared_gate = Arc::clone(&shared_cb);
+                        let _ = pad.add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                            let has_sps = info
+                                .buffer()
+                                .map(|b| buffer_contains_sps(&b))
+                                .unwrap_or(false);
+                            let mut st = shared_gate.lock().expect("链接状态锁中毒");
+                            if !st.ts_video_sps_seen {
+                                if !has_sps {
+                                    return gstreamer::PadProbeReturn::Drop;
+                                }
+                                st.ts_video_sps_seen = true;
+                                tracing::info!("视频 SPS 门控放行: 首个含 SPS 的 AU");
+                            }
+                            gstreamer::PadProbeReturn::Ok
+                        });
                         if let Err(e) = pad.link(&video_sink_pad) {
                             state.error = Some(ProductionError::PipelineBuild(format!(
                                 "链接视频 pad 失败: {e}"
@@ -555,25 +702,38 @@ impl NormalizedPipeline {
                         }
                     };
                     let mpegversion = structure.get::<i32>("mpegversion").unwrap_or(1);
-                    if mpegversion != 1 {
+                    if mpegversion != 1 && mpegversion != 4 {
                         state.error = Some(ProductionError::UnsupportedAudioCodec(format!(
                             "audio/mpeg mpegversion={mpegversion}"
                         )));
                         return;
                     }
-                    if descriptor_cb.audio != AudioCodec::Mp2 {
-                        state.error = Some(ProductionError::UnsupportedAudioCodec(caps_name));
-                        return;
-                    }
+                    // 音频编码由 caps 最终确认（描述符 hint 不再先行门控）：
+                    // mpegversion=1 → MP2 转码链；mpegversion=4 → AAC 链
+                    // （直通/转码由 aacparse_ts 的协商 caps 再行决策）
                     if !state.ts_audio_linked {
-                        if let Err(e) = pad.link(&audio_sink_pad) {
+                        let (dst_pad, codec, codec_name) = if mpegversion == 1 {
+                            (
+                                audio_sink_pad.clone(),
+                                AudioCodec::Mp2,
+                                "MP2",
+                            )
+                        } else {
+                            (
+                                aac_ts_sink_pad.clone(),
+                                AudioCodec::Aac,
+                                "AAC",
+                            )
+                        };
+                        if let Err(e) = pad.link(&dst_pad) {
                             state.error = Some(ProductionError::PipelineBuild(format!(
                                 "链接音频 pad 失败: {e}"
                             )));
                             return;
                         }
                         state.ts_audio_linked = true;
-                        tracing::info!("音频流确认: MP2 ({caps_struct})");
+                        state.ts_audio_codec = Some(codec);
+                        tracing::info!("音频流确认: {codec_name} ({caps_struct})");
                     }
                 } else if caps_name.starts_with("video/x-") {
                     state.error = Some(ProductionError::UnsupportedVideoCodec(
@@ -632,6 +792,12 @@ impl NormalizedPipeline {
         state.completed_shape().ok_or_else(|| {
             ProductionError::PipelineRuntime("链接完成后形态缺失（内部一致性）".into())
         })
+    }
+
+    /// TS 形态经 caps 确认的音频编码（pad-added 判定；未确认时为 None）。
+    /// 描述符 hint 在 caps 前不反映真实编码，事件侧应以本值为准。
+    pub fn confirmed_ts_audio(&self) -> Option<AudioCodec> {
+        self.shared.lock().expect("链接状态锁中毒").ts_audio_codec
     }
 
     /// 任一动态 pad 是否已出现（RTSP：区分 PLAY 后无数据 vs 数据不完整）。
@@ -710,6 +876,43 @@ impl NormalizedPipeline {
 /// 文本匹配；该失败的后果仅是旧分片残留（m3u8 已不引用），对播放无影响。
 fn is_fragment_delete_failure(text: &str) -> bool {
     text.contains("Failed to delete fragment file")
+}
+
+/// H.264 byte-stream AU 是否含 SPS NAL（type 7）。
+fn buffer_contains_sps(buffer: &gst::BufferRef) -> bool {
+    buffer
+        .map_readable()
+        .map(|map| bytes_contain_sps(map.as_slice()))
+        .unwrap_or(false)
+}
+
+/// 扫描全部起始码（3 字节 `00 00 01` 或 4 字节 `00 00 00 01`）找 SPS NAL。
+///
+/// 不只看首个 NAL：广播流的 IDR AU 通常为 `[AUD, SPS, PPS, SEI…, IDR]`，
+/// SPS 不在首位。起始码后的 NAL 头字节低 5 位为 nal_unit_type；不依赖
+/// SPS 内容合法性。
+fn bytes_contain_sps(d: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= d.len() {
+        if d[i] == 0 && d[i + 1] == 0 {
+            if d[i + 2] == 1 {
+                if d[i + 3] & 0x1F == 7 {
+                    return true;
+                }
+                i += 4;
+                continue;
+            }
+            if i + 5 <= d.len() && d[i + 2] == 0 && d[i + 3] == 1 {
+                if d[i + 4] & 0x1F == 7 {
+                    return true;
+                }
+                i += 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn make_element(name: &str) -> Result<gst::Element, ProductionError> {
@@ -827,7 +1030,7 @@ pub(crate) fn ensure_output_paths(target: &HlsTarget) -> Result<(), ProductionEr
 
 #[cfg(test)]
 mod tests {
-    use super::is_fragment_delete_failure;
+    use super::{bytes_contain_sps, is_fragment_delete_failure};
 
     #[test]
     fn matches_fragment_delete_failure_and_only_that() {
@@ -841,5 +1044,34 @@ mod tests {
         assert!(!is_fragment_delete_failure(
             "Failed to write fragment file 'C:\\x\\seg00006.ts' [gsthlssink2.c]"
         ));
+    }
+
+    fn au(nal_types: &[u8]) -> Vec<u8> {
+        // 每 NAL 用 4 字节起始码，后跟 type 头字节与 2 字节占位
+        let mut v = Vec::new();
+        for &t in nal_types {
+            v.extend_from_slice(&[0, 0, 0, 1, t, 0xAA, 0xBB]);
+        }
+        v
+    }
+
+    #[test]
+    fn sps_detection_scans_all_nals_and_start_code_lengths() {
+        // 非 IDR AU（AUD+SEI+slice）：无 SPS
+        assert!(!bytes_contain_sps(&au(&[0x09, 0x06, 0x61])));
+        // IDR au：SPS 在第 2 位（CCTV3 实测形态 [AUD,SPS,PPS,SPS,PPS,SEI,SEI,IDR]）
+        assert!(bytes_contain_sps(&au(&[
+            0x09, 0x67, 0x68, 0x67, 0x68, 0x06, 0x06, 0x65
+        ])));
+        // SPS 在首位
+        assert!(bytes_contain_sps(&au(&[0x67, 0x68, 0x65])));
+        // 3 字节起始码
+        assert!(bytes_contain_sps(&[0, 0, 1, 0x09, 0, 0, 1, 0x67, 0]));
+        // type 7 但 nal_ref_idc 不同（0x27 = ref_idc 1, type 7）
+        assert!(bytes_contain_sps(&au(&[0x09, 0x27])));
+        // type 8 PPS / type 5 IDR 不算 SPS
+        assert!(!bytes_contain_sps(&au(&[0x68, 0x65])));
+        // 过短 buffer
+        assert!(!bytes_contain_sps(&[0, 0]));
     }
 }

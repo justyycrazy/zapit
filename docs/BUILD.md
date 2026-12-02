@@ -157,8 +157,12 @@ cargo test --workspace
    生产线程同进程交叉时，整套运行会挂死或 `STATUS_HEAP_CORRUPTION`
    （2026-11-30 实测两形态皆有）；逐用例独立进程运行则全部稳定通过。
    已固化为 `scripts/run_gated_tests.sh`（每用例一次 cargo 调用，
-   端口 attach 失败自动换端口重试）。模拟源的随机端口在 pick→close→bind
-   之间存在被系统抢占窗口，重试机制同时消除该偶发失败。
+   端口 attach 失败自动换端口重试）。模拟源随机端口历史上的偶发
+   `spawn_rtsp_server: attach 重试超时`（高密度测试下可达 30%）根因是
+   **用 UDP socket 探测端口、而 gst-rtsp-server 监听的是 TCP**：UDP 空闲
+   不代表同号 TCP 空闲，且 Windows 分配器短时间内倾向复用同号，重试次次
+   撞同一被占端口。已修正为 RTSP 用 TCP 探测（`pick_free_tcp_port`）、
+   RTP 源保留 UDP 探测；修正后连跑 15/15 零 attach 失败。
 3. **联调环境**：共享组播组（如 `239.61.4.176:1025`）上可能同时存在
    现网真实流——本地模拟发送端必须使用独立组播组或单播地址，否则两路
    TS 交织导致解析混乱。

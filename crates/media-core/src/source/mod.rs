@@ -23,6 +23,14 @@ use crate::ProductionError;
 use crate::config::SourceConfig;
 use crate::descriptor::SourceDescriptor;
 
+/// pad 链接完成后等待管线进入 PLAYING 的窗口。
+///
+/// 中途加入组播/RTSP 的首个视频 buffer 通常不是 IDR：管线在 h264parse 前
+/// 丢弃首个 SPS 之前的帧（见 pipeline.rs），因此等待时长 ≈ 一个 GOP。
+/// IPTV 编码器最坏 GOP 典型 10s，15s = 最坏 GOP + 余量。超时报错（真坏流
+/// 不无限等）。
+const PLAYING_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// 观察停止标志（生产线程循环轮询）。
 pub(crate) fn stop_requested(stop: &Arc<AtomicBool>) -> bool {
     stop.load(Ordering::Acquire)
@@ -183,9 +191,14 @@ fn run_rtp_production(
         let complete = pipe.poll_link_state()?;
         if complete && !descriptor_sent {
             descriptor_sent = true;
-            let _ = evt_tx.send(ProductionEvent::DescriptorReady(descriptor.clone()));
-            playing_deadline =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+            // 音频编码以 tsdemux caps 现场确认为准（hint 可能是 MP2，
+            // 实际为 AAC-in-TS 的流经此修正）
+            let mut confirmed = descriptor.clone();
+            if let Some(audio) = pipe.confirmed_ts_audio() {
+                confirmed.audio = audio;
+            }
+            let _ = evt_tx.send(ProductionEvent::DescriptorReady(confirmed));
+            playing_deadline = Some(std::time::Instant::now() + PLAYING_WAIT);
         }
         if !descriptor_sent {
             let started = pads_started.get_or_insert(std::time::Instant::now());
@@ -199,7 +212,7 @@ fn run_rtp_production(
             } else if let Some(dl) = playing_deadline {
                 if std::time::Instant::now() > dl {
                     return Err(ProductionError::PipelineRuntime(
-                        "pad 链接后等待 PLAYING 超时 (10s)".into(),
+                        "pad 链接后等待 PLAYING 超时 (15s)".into(),
                     ));
                 }
             }
@@ -254,13 +267,19 @@ fn run_rtsp_production(
             let complete = pipe.poll_link_state()?;
             if complete && !descriptor_sent {
                 descriptor_sent = true;
-                // 形态决定描述符（TS: H264+MP2；ES: H264+AAC），plan_for 校验规格
+                // 形态决定描述符（TS: H264+MP2/AAC；ES: H264+AAC），plan_for 校验规格；
+                // TS 的音频编码以 tsdemux caps 现场确认为准
                 let shape = pipe.completed_shape()?;
-                let descriptor = shape.descriptor();
+                let mut descriptor = shape.descriptor();
+                if shape == crate::pipeline::MediaShape::MpegTsInRtp {
+                    if let Some(audio) = pipe.confirmed_ts_audio() {
+                        descriptor.audio = audio;
+                    }
+                }
                 let _plan = crate::plan_for(&descriptor)?;
                 let _ = evt_tx.send(ProductionEvent::DescriptorReady(descriptor.clone()));
                 playing_deadline =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                    Some(std::time::Instant::now() + PLAYING_WAIT);
             }
             if !descriptor_sent {
                 // 无媒体兜底：pad 未出现（first_pad_seen=false）→ PLAY 无 RTP；
@@ -280,7 +299,7 @@ fn run_rtsp_production(
                 } else if let Some(dl) = playing_deadline {
                     if std::time::Instant::now() > dl {
                         return Err(ProductionError::PipelineRuntime(
-                            "pad 链接后等待 PLAYING 超时 (10s)".into(),
+                            "pad 链接后等待 PLAYING 超时 (15s)".into(),
                         ));
                     }
                 }
