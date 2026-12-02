@@ -53,10 +53,10 @@ pub(crate) struct NormalizedPipeline {
 }
 
 /// RTSP 路径回调所需的元素/pad 引用（从尾部接线阶段传递给回调连接阶段）。
+/// 音频 funnel（funnel_a）已静态预接线，无需经回调传递。
 struct RtspPadCtx {
     /// ES 视频前置 parse（nal→au 聚合；depay 输出链接到它的 sink）
     h264parse_es: gst::Element,
-    funnel_a: gst::Element,
     aacparse_es: gst::Element,
     demux_sink: gst::Pad,
     pad_sinks: Arc<Mutex<Vec<gst::Element>>>,
@@ -383,7 +383,6 @@ impl NormalizedPipeline {
 
                 rtsp_ctx = Some(RtspPadCtx {
                     h264parse_es,
-                    funnel_a,
                     aacparse_es,  // 注意：aacparse_es.sink 由回调链接 rtpmp4gdepay.src
                     demux_sink: demux.static_pad("sink").expect("tsdemux sink pad"),
                     pad_sinks: Arc::new(Mutex::new(pad_sinks)),

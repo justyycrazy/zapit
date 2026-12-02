@@ -19,10 +19,11 @@ cargo build --release                # 发布构建（thin LTO）
 - 前置条件见 [ENVIRONMENT.md](ENVIRONMENT.md)。
 - `build.rs` **定向复制** GStreamer DLL 到 `target/<profile>/`：
   - 插件：白名单（代码实际使用的元素 + rtspsrc/hlssink2 运行时隐含
-    依赖 + 测试模拟源元件，共 21 个），天然排除残缺的 `gstpython.dll`
-    （堆损坏根因，见已知问题 1）；
+    依赖 + 测试模拟源元件，`PLUGIN_ALLOWLIST` 共 20 个），天然排除
+    残缺的 `gstpython.dll`（堆损坏根因，见已知问题 1）；
   - bin 运行时库：以 zapit 直接链接的 gst 核心库 + 白名单插件的
-    **PE 导入表依赖闭包**计算子集（35 个），不会漏依赖；
+    **PE 导入表依赖闭包**计算子集（数量随 GStreamer 安装的导入表
+    浮动，当前 34 个），不会漏依赖；
   - 历史全量复制的多余 DLL 会在下次构建时自动清理；
   - **维护**：代码新增 GStreamer 元素时，用 `gst-inspect-1.0 <元素名>`
     反查宿主 DLL 并同步 build.rs 的 `PLUGIN_ALLOWLIST`（缺漏会在运行

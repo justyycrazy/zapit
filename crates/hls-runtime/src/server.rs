@@ -17,8 +17,8 @@ use tiny_http::{Header, Response, Server};
 use crate::error::HlsError;
 use crate::session::HlsSession;
 
-const PLAYLIST_MIME: &[u8] = b"application/vnd.apple.mpegurl";
-const SEGMENT_MIME: &[u8] = b"video/mp2t";
+const PLAYLIST_MIME: &str = "application/vnd.apple.mpegurl";
+const SEGMENT_MIME: &str = "video/mp2t";
 
 struct RuntimeInner {
     server: Server,
@@ -177,11 +177,7 @@ fn handle_request(inner: &RuntimeInner, _temp_root: &PathBuf, request: tiny_http
     };
 
     let is_playlist = file_path.extension().and_then(|e| e.to_str()) == Some("m3u8");
-    let ct = if is_playlist {
-        "application/vnd.apple.mpegurl"
-    } else {
-        "video/mp2t"
-    };
+    let ct = if is_playlist { PLAYLIST_MIME } else { SEGMENT_MIME };
     let mut resp = Response::from_data(bytes);
     if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
         resp = resp.with_header(h);

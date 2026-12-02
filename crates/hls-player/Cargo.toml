@@ -12,4 +12,3 @@ libmpv2-sys = "4.0.1"
 # 必须与 egui_glow 0.37 的 glow 版本一致（0.17.0），否则类型不匹配
 glow = "0.17"
 thiserror.workspace = true
-tracing.workspace = true

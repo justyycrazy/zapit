@@ -97,7 +97,7 @@ impl MpvPlayer {
             init.set_property("load-scripts", false)?;
             // 嵌入渲染模式：视频输出交给 render API，而不是自建窗口
             init.set_property("vo", "libmpv")?;
-            // mpv 内部日志走 stderr（tracing 文件捕获）。demux/lavf 用于诊断
+            // mpv 内部日志走进程 stderr（terminal=true）。demux/lavf 用于诊断
             // HLS 分段、时间戳与丢包问题；ao/vo 用于诊断输出问题。
             // debug 构档打开逐包细节（排查分段/时间戳问题用）；
             // release 构档收敛为 info，避免日志噪声。

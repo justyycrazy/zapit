@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::session::check_ready_for_test;
-use crate::{default_session_root, first_complete_segment_in, HlsRuntime, HlsSession};
+use crate::{default_session_root, first_complete_segment_in, HlsRuntime};
 
 /// 简易 HTTP GET 客户端（仅测试用）：返回 (status, content_type, body)。
 fn http_get(url: &str) -> (u16, String, Vec<u8>) {
