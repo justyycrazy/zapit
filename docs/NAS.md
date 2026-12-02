@@ -53,5 +53,8 @@ zapit（播放）与生产核心（NAS）各自独立进程，通过 LAN 内 HLS
 - 会话目录：`<root>/<uuid>/`
   - `index.m3u8`（滚动窗口 + MEDIA_SEQUENCE）
   - `seg%05d.ts`（MPEG-TS 分片）
+  - `.owner`（归属锁：运行时持有的 std 文件锁，Windows 为 LockFileEx、Unix 为
+    flock；hls-runtime 启动时据此在后台清理无主的遗留目录，所有平台一致。
+    会话根目录须位于本地文件系统）
 - HTTP：`http://<host>:<port>/<uuid>/index.m3u8`（端口随机 + UUID 令牌）
 - 生命周期：`open_session` → 生产 → `close_session`（目录随之清理）

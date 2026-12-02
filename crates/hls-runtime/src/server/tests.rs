@@ -1,11 +1,11 @@
-//! hls-runtime 单元测试：绑定、令牌隔离、穿越防护、就绪条件、停机。
+//! hls-runtime 单元测试：绑定、令牌隔离、穿越防护、就绪条件、停机、遗留目录清理。
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::session::check_ready_for_test;
+use crate::session::{check_ready_for_test, sweep_stale_sessions};
 use crate::{default_session_root, first_complete_segment_in, HlsRuntime};
 
 /// 简易 HTTP GET 客户端（仅测试用）：返回 (status, content_type, body)。
@@ -153,4 +153,53 @@ fn shutdown_stops_thread_and_cleans_sessions() {
     assert!(!s.dir.exists(), "停机应清理活跃会话目录");
     // 重复 shutdown 应幂等
     rt.shutdown();
+}
+
+/// 独立的清理测试根目录（不碰默认会话根）。
+fn sweep_test_root() -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("zapit-hls-sweep-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("建测试根目录");
+    root
+}
+
+#[test]
+fn sweep_spares_fresh_unlocked_dir_within_grace() {
+    let root = sweep_test_root();
+    // 刚建目录、尚未加锁的会话（与 open_session 竞争的窗口）：宽限期内不动
+    let fresh = root.join("cccccccccccccccccccccccccccccccc");
+    std::fs::create_dir_all(&fresh).expect("建目录");
+
+    assert_eq!(sweep_stale_sessions(&root, Duration::from_secs(60)), (0, 0));
+    assert!(fresh.exists());
+    assert_eq!(sweep_stale_sessions(&root.join("missing"), Duration::ZERO), (0, 0));
+
+    std::fs::remove_dir_all(&root).expect("清测试根目录");
+}
+
+#[test]
+fn sweep_removes_stale_dirs_but_spares_held_sessions() {
+    let root = sweep_test_root();
+    // 旧版遗留目录：没有锁文件
+    let legacy = root.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    std::fs::create_dir_all(&legacy).expect("建目录");
+    std::fs::write(legacy.join("index.m3u8"), "#EXTM3U\n").expect("写播放列表");
+    // 持有者已退出的目录：锁文件还在，但没人持有
+    let orphan = root.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    std::fs::create_dir_all(&orphan).expect("建目录");
+    std::fs::write(orphan.join(".owner"), b"").expect("写锁文件");
+    // 根目录下的普通文件不属于会话
+    std::fs::write(root.join("stray.txt"), b"x").expect("写杂项文件");
+    // 活跃会话：归属锁由运行时持有
+    let rt = HlsRuntime::new(root.clone()).expect("启动运行时");
+    let live = rt.open_session(&root).expect("会话");
+
+    assert_eq!(sweep_stale_sessions(&root, Duration::ZERO), (2, 0));
+    assert!(!legacy.exists() && !orphan.exists());
+    assert!(live.dir.exists(), "锁仍被持有的会话目录不能动");
+    assert!(root.join("stray.txt").exists(), "非目录项不动");
+
+    // 锁随会话关闭释放，目录照常清理干净（锁文件不卡删除）
+    rt.close_session(&live);
+    assert!(!live.dir.exists());
+    std::fs::remove_dir_all(&root).expect("清测试根目录");
 }

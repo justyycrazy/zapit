@@ -109,9 +109,15 @@ cargo build --release                # 发布构建（thin LTO）
 
 ### 日志
 
-- tracing：stderr，`RUST_LOG` 过滤（缺省 `info,zapit=debug`）；
-- libmpv 内部日志：走进程 stderr（`terminal=true`，msg-level 见
-  `hls-player/src/lib.rs`）；
+- tracing 与 libmpv 内部日志均写 **stdout**（实测 stderr 为空）。tracing 由
+  `RUST_LOG` 过滤，缺省 `info,zapit=debug`；libmpv `terminal=true`，msg-level
+  见 `hls-player/src/lib.rs`（debug 构档 `vo=debug`，release 为 `info`）。
+  release 构档无控制台（`windows_subsystem=windows`），需重定向 stdout 才能采集；
+- debug 构档可见的 `[vo/libmpv] mpv_render_context_render() not being called
+  or stuck.` 是 mpv VO 的 200 ms 看门狗（verbose 级）：嵌入方超过 200 ms 没调用
+  `mpv_render_context_render()` 取帧，就丢弃该帧并打印，不是错误。起播瞬间
+  1–2 条（首帧渲染器初始化）、窗口最小化期间约每秒 4–5 条（eframe 对最小化
+  窗口只跑 `logic()`、不执行绘制回调）均属预期，音频与播放不受影响；
 - panic 兜底：exe 旁 `zapit-panic.log`（追加写，含 backtrace）。
 
 ## 测试
@@ -130,8 +136,16 @@ cargo test --workspace
 
 ## 已知行为
 
-- HLS 会话目录：`%TEMP%\zapit-hls\<uuid>\`（停止/退出时清理；进程被强杀
-  时遗留属预期）；
+- 窗口尺寸下限 720×480：首次启动（无存盘几何）即以此尺寸打开；拖拽与
+  程序化调整都受 winit 最小尺寸约束；此外打开时与尺寸变化时各检查一次，
+  客户区不足即抬到下限（见已知问题 5）；
+- 本机 HLS HTTP 服务随应用启动创建、退出时停止（127.0.0.1 随机端口；没有
+  会话时任何请求都是 404）；
+- HLS 会话目录：`%TEMP%\zapit-hls\<uuid>\`（停止/退出时清理），内含 `.owner`
+  归属锁（std 文件锁，所有平台一致）。应用启动时在后台线程清理无主目录——
+  锁未被任何进程持有、且目录超过 60 秒未改动——上次被强杀/崩溃的实例遗留的
+  目录由此回收；不播放也会清理。强杀后一分钟内重启时遗留目录仍在宽限期内，
+  留到下次启动清理；
 - HLS 播放地址为随机端口 + 会话 UUID，令牌不可预测；
 - 敏感 URL 约束：RTSP token/凭据不进源码、日志、UI 展示（展示经
   `sanitize_rtsp_url` 脱敏）与提交记录。
@@ -179,3 +193,16 @@ cargo test --workspace
    object=NULL），gst-inspect 定向插件路径确认元素缺失，A/B 单变量
    （同一探针同一源，仅切换插件目录）复现/消除。修复：白名单加入
    `gstgio.dll`（其 gio/gmodule 运行时依赖由 DLL 闭包自动带出）。
+5. **最小化状态退出后，下次启动窗口退化且永远停在“正在等…”——根因已定位
+   并修复（窗口尺寸下限检查）**：egui-winit 0.37 保存窗口几何时，最小化的
+   窗口读到的是退化尺寸（实测 `0×0` 或 `64×64`，位置为原点或 −32000）且
+   `is_maximized()` 为 false，该几何被原样写入 app.ron；eframe 还原它时不受
+   `min_inner_size` 约束。窗口小于侧栏（252）+ 状态栏（38）的布局下限后视频
+   矩形为空，而 egui_glow 只执行 `rect.is_positive()` 的绘制回调，mpv 渲染
+   上下文（在回调里懒创建）建不出来，协调器“等渲染上下文再 loadfile”无限
+   重试。修复：`WindowSizeGuard` 在打开时与尺寸变化时检查客户区，小于
+   720×480 即发 `InnerSize(720×480)`（最小化期间上报的退化尺寸不算数；尺寸
+   未变不重复下发）。修复后实测：存盘 `64×64` 启动 0.35 s 内抬到 720×480 并
+   正常起播；程序化 `SetWindowPos(400×300)` / `(1000×100)` 均被抬回下限。
+   按设计接受的残留：最小化状态退出仍会存下退化几何，下次启动以 720×480
+   非最大化打开，需手动最大化。

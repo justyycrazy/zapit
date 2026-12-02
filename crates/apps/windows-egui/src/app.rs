@@ -22,6 +22,49 @@ use crate::theme;
 
 const STORAGE_KEY: &str = "zapit.catalog.v1";
 
+/// 窗口尺寸下限（逻辑像素），也是首次启动的窗口尺寸（无存盘几何时）。
+/// 侧栏 252 + 状态栏 38 之外才是视频区，低于此值布局退化。
+pub const MIN_WINDOW_SIZE: [f32; 2] = [720.0, 480.0];
+
+/// 窗口客户区是否小于布局下限（留 0.5 逻辑像素余量给 DPI 取整）。
+fn window_is_undersized(inner: egui::Rect) -> bool {
+    inner.width() < MIN_WINDOW_SIZE[0] - 0.5 || inner.height() < MIN_WINDOW_SIZE[1] - 0.5
+}
+
+/// 窗口尺寸下限的两道检查。
+///
+/// 拖拽调整由 winit 的最小尺寸约束保证；但 eframe 从 app.ron 还原的几何不受
+/// 该约束——上次在最小化状态退出时，egui-winit 0.37 存下的是最小化窗口的
+/// 退化尺寸（64×64 @ 原点），下次启动视频矩形为空，渲染上下文建不出来，
+/// 播放永远停在等待。因此打开时与尺寸变化时各检查一次，不足则抬到下限。
+#[derive(Default)]
+struct WindowSizeGuard {
+    /// 上一帧的窗口客户区；None 表示尚未上报。
+    last_inner: Option<egui::Rect>,
+}
+
+impl WindowSizeGuard {
+    fn on_frame(&mut self, ctx: &egui::Context) {
+        let (inner, minimized) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().minimized));
+        // 最小化时上报的是退化尺寸，不算数
+        if minimized == Some(true) {
+            return;
+        }
+        let Some(inner) = inner else {
+            return;
+        };
+        // 尺寸没变就不重复检查，也避免平台拒绝调整时逐帧重发
+        if self.last_inner == Some(inner) {
+            return;
+        }
+        self.last_inner = Some(inner);
+        if window_is_undersized(inner) {
+            tracing::info!("窗口尺寸小于布局下限，调整为下限");
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(MIN_WINDOW_SIZE.into()));
+        }
+    }
+}
+
 /// UI 线程专用裸指针包装：PaintCallback 闭包捕获用。
 ///
 /// # SAFETY（unsafe 边界：egui 回调签名与线程约束）
@@ -138,6 +181,7 @@ pub struct ZapitApp {
     show_manual: bool,
     pending_import: Option<ChannelCatalog>,
     import_error: Option<String>,
+    window_size: WindowSizeGuard,
 }
 
 impl ZapitApp {
@@ -222,6 +266,7 @@ impl ZapitApp {
             show_manual: false,
             pending_import: None,
             import_error: restore_error,
+            window_size: WindowSizeGuard::default(),
         }
     }
 
@@ -1021,6 +1066,7 @@ impl ZapitApp {
 
 impl eframe::App for ZapitApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_size.on_frame(ctx);
         if let Some(spec) = self.pending_autostart.take() {
             self.manual_mode = true;
             self.launch(spec, ctx);
@@ -1228,5 +1274,92 @@ mod tests {
         assert!(restored.catalog.is_empty());
         assert!(restored.sidebar_visible);
         assert!(error.is_some());
+    }
+
+    /// 跑一次 logic（eframe 在窗口最小化时也只跑这条路径）：喂入窗口状态，
+    /// 返回本帧下发的视口命令。
+    fn run_window_frame(
+        guard: &mut WindowSizeGuard,
+        ctx: &egui::Context,
+        inner_rect: Option<egui::Rect>,
+        minimized: bool,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                inner_rect,
+                minimized: Some(minimized),
+                ..Default::default()
+            },
+        );
+        ctx.run_logic(&input, |ctx| guard.on_frame(ctx))
+            .viewport_commands
+            .remove(&egui::ViewportId::ROOT)
+            .unwrap_or_default()
+    }
+
+    fn rect(w: f32, h: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))
+    }
+
+    fn is_raise_to_minimum(cmds: &[egui::ViewportCommand]) -> bool {
+        matches!(
+            cmds,
+            [egui::ViewportCommand::InnerSize(size)] if *size == egui::vec2(720.0, 480.0)
+        )
+    }
+
+    #[test]
+    fn undersized_window_is_detected_with_rounding_margin() {
+        assert!(!window_is_undersized(rect(720.0, 480.0)));
+        assert!(!window_is_undersized(rect(719.8, 480.0)), "DPI 取整余量内不算");
+        assert!(window_is_undersized(rect(64.0, 64.0)));
+        assert!(window_is_undersized(rect(1280.0, 300.0)));
+    }
+
+    #[test]
+    fn undersized_window_is_raised_to_minimum_on_open_and_on_resize() {
+        let ctx = egui::Context::default();
+        let mut guard = WindowSizeGuard::default();
+        // 打开：还原出退化几何 → 抬到下限
+        assert!(is_raise_to_minimum(&run_window_frame(
+            &mut guard,
+            &ctx,
+            Some(rect(64.0, 64.0)),
+            false
+        )));
+        // 调整生效后：不再下发
+        assert!(run_window_frame(&mut guard, &ctx, Some(rect(720.0, 480.0)), false).is_empty());
+        assert!(run_window_frame(&mut guard, &ctx, Some(rect(720.0, 480.0)), false).is_empty());
+        // 之后尺寸再次跌破下限（如跨屏 DPI 变化）→ 再抬一次
+        assert!(is_raise_to_minimum(&run_window_frame(
+            &mut guard,
+            &ctx,
+            Some(rect(480.0, 320.0)),
+            false
+        )));
+    }
+
+    #[test]
+    fn normal_or_unchanged_or_minimized_window_is_left_alone() {
+        let ctx = egui::Context::default();
+        let mut guard = WindowSizeGuard::default();
+        // 尺寸尚未上报：跳过，且不算检查过
+        assert!(run_window_frame(&mut guard, &ctx, None, false).is_empty());
+        assert!(run_window_frame(&mut guard, &ctx, Some(rect(1280.0, 720.0)), false).is_empty());
+        // 最小化时上报的退化尺寸不算数
+        assert!(run_window_frame(&mut guard, &ctx, Some(rect(0.0, 0.0)), true).is_empty());
+
+        let mut guard = WindowSizeGuard::default();
+        assert!(run_window_frame(&mut guard, &ctx, None, false).is_empty());
+        assert!(is_raise_to_minimum(&run_window_frame(
+            &mut guard,
+            &ctx,
+            Some(rect(64.0, 64.0)),
+            false
+        )));
+        // 平台拒绝调整（尺寸没变）：不逐帧重发
+        assert!(run_window_frame(&mut guard, &ctx, Some(rect(64.0, 64.0)), false).is_empty());
     }
 }

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,17 +15,27 @@ use std::time::Duration;
 use tiny_http::{Header, Response, Server};
 
 use crate::error::HlsError;
-use crate::session::HlsSession;
+use crate::owner_lock::OwnerGuard;
+use crate::session::{sweep_stale_sessions, HlsSession};
 
 const PLAYLIST_MIME: &str = "application/vnd.apple.mpegurl";
 const SEGMENT_MIME: &str = "video/mp2t";
+/// 遗留会话目录的宽限期：改动时间在此之内的无主目录不动。
+const STALE_SESSION_GRACE: Duration = Duration::from_secs(60);
+
+/// 一个活跃会话在注册表中的登记项。
+struct SessionEntry {
+    dir: PathBuf,
+    /// 会话目录的归属锁，随登记项注销而释放。
+    owner: OwnerGuard,
+}
 
 struct RuntimeInner {
     server: Server,
     stop: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// token → 会话目录（活跃会话注册表）
-    sessions: Mutex<HashMap<String, PathBuf>>,
+    /// token → 会话登记项（活跃会话注册表）
+    sessions: Mutex<HashMap<String, SessionEntry>>,
     addr: SocketAddr,
 }
 
@@ -35,7 +45,8 @@ pub struct HlsRuntime {
 }
 
 impl HlsRuntime {
-    /// 绑定 127.0.0.1 随机端口并启动服务线程。
+    /// 绑定 127.0.0.1 随机端口并启动服务线程；同时在后台清理 `temp_root` 下
+    /// 无主的遗留会话目录（上次被强杀/崩溃的实例留下的）。
     pub fn new(temp_root: PathBuf) -> Result<Self, HlsError> {
         let server = Server::http("127.0.0.1:0")
             .map_err(|e| HlsError::Bind(format!("{e}")))?;
@@ -49,11 +60,20 @@ impl HlsRuntime {
         });
 
         let inner_for_thread = Arc::clone(&inner);
+        let serve_root = temp_root.clone();
         let handle = std::thread::Builder::new()
             .name("hls-http".into())
-            .spawn(move || serve_loop(inner_for_thread, temp_root))
+            .spawn(move || serve_loop(inner_for_thread, serve_root))
             .map_err(|e| HlsError::Internal(format!("服务线程启动失败: {e}")))?;
         *inner.thread.lock().expect("服务线程句柄锁中毒") = Some(handle);
+
+        // 遗留目录可能很大（每会话数 MB），放到独立线程，不阻塞调用方起播
+        if let Err(e) = std::thread::Builder::new()
+            .name("hls-sweep".into())
+            .spawn(move || sweep_stale_sessions_logged(&temp_root, STALE_SESSION_GRACE))
+        {
+            tracing::warn!("遗留会话目录清理线程启动失败: {e}");
+        }
 
         Ok(Self { inner })
     }
@@ -63,24 +83,41 @@ impl HlsRuntime {
         self.inner.addr
     }
 
-    /// 打开新会话：创建独立目录并注册令牌路径。
+    /// 打开新会话：创建独立目录、加归属锁并注册令牌路径。
     pub fn open_session(&self, temp_root: &PathBuf) -> Result<HlsSession, HlsError> {
         let session = HlsSession::create(temp_root, self.inner.addr)?;
+        // 加锁失败就不能留下无主目录（会被遗留清理误删）：直接回收并报错
+        let owner = match OwnerGuard::acquire(&session.dir) {
+            Ok(owner) => owner,
+            Err(e) => {
+                session.remove();
+                return Err(HlsError::SessionCreate(e));
+            }
+        };
         self.inner
             .sessions
             .lock()
             .expect("会话表锁中毒")
-            .insert(session.token.clone(), session.dir.clone());
+            .insert(
+                session.token.clone(),
+                SessionEntry {
+                    dir: session.dir.clone(),
+                    owner,
+                },
+            );
         Ok(session)
     }
 
-    /// 关闭会话：删除目录与会话状态。
+    /// 关闭会话：释放归属锁、删除目录与会话状态。
     pub fn close_session(&self, session: &HlsSession) {
-        self.inner
+        // 先释放锁（登记项 drop），再删目录，避免 .owner 句柄卡住删除
+        let entry = self
+            .inner
             .sessions
             .lock()
             .expect("会话表锁中毒")
             .remove(&session.token);
+        drop(entry);
         session.remove();
     }
 
@@ -94,12 +131,12 @@ impl HlsRuntime {
         }
         // 兜底清理所有仍注册的会话目录
         let mut sessions = self.inner.sessions.lock().expect("会话表锁中毒");
-        for (token, dir) in sessions.drain() {
-            let _ = token;
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!("停机会话目录清理失败 (dir 已省略): {e}");
-                }
+        for (_, entry) in sessions.drain() {
+            drop(entry.owner);
+            match std::fs::remove_dir_all(&entry.dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("停机会话目录清理失败 (dir 已省略): {e}"),
             }
         }
     }
@@ -108,6 +145,17 @@ impl HlsRuntime {
 impl Drop for HlsRuntime {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// 遗留会话目录清理 + 结果日志（不输出目录名：目录名即会话令牌）。
+fn sweep_stale_sessions_logged(root: &Path, min_age: Duration) {
+    let (removed, failed) = sweep_stale_sessions(root, min_age);
+    if removed > 0 {
+        tracing::info!("已清理遗留会话目录: {removed} 个");
+    }
+    if failed > 0 {
+        tracing::warn!("遗留会话目录清理失败: {failed} 个");
     }
 }
 
@@ -158,7 +206,7 @@ fn handle_request(inner: &RuntimeInner, _temp_root: &PathBuf, request: tiny_http
 
     let dir = {
         let map = inner.sessions.lock().expect("会话表锁中毒");
-        map.get(token).cloned()
+        map.get(token).map(|entry| entry.dir.clone())
     };
     let Some(dir) = dir else {
         respond_error(request, 404, "not found");

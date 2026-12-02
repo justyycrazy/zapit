@@ -105,7 +105,8 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
 | media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
 | 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
-| hls-runtime 单元 | 6 | 会话/令牌/就绪检测 |
+| hls-runtime 单元 | 11 | 会话/令牌/就绪检测 + 归属锁（持锁期间有主、句柄关闭后无主、无锁文件与残留锁文件均为无主）+ **遗留会话目录清理回归**（无主目录删除、持锁目录不动、宽限期内不动） |
+| windows-egui 单元 | 17 | 频道表解析/校验/选源与持久化往返（lib 12）；**窗口尺寸下限检查**（bin 5：打开时抬到 720×480、尺寸变化时再检查、最小化/未变化不动） |
 | windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |
 

@@ -23,6 +23,10 @@ gstreamer-plugins\      # build.rs 复制的插件目录（随 target 目录分�
 - [ ] 双击 `zapit.exe` 打开窗口（无控制台窗口闪退；release 为 windows_subsystem=windows）
 - [ ] 无 DLL 缺失弹窗（gstapp/gstreamer-1.0-0/libmpv-2 等）
 - [ ] 退出后 `%TEMP%\zapit-hls\` 无遗留会话目录
+- [ ] 强杀进程后重启：遗留会话目录被后台清理（日志出现“已清理遗留会话目录”），
+      起播不受影响。目录须超过 60 秒未改动才会被清——强杀后一分钟内重启时
+      不会出现该日志（目录留到下次启动），需等满一分钟再重启验证；
+      不播放只打开窗口也会清理
 
 ## 2. dev-HLS 路径（不依赖任何源）
 
@@ -52,11 +56,14 @@ gstreamer-plugins\      # build.rs 复制的插件目录（随 target 目录分�
 - [ ] 同一源连续 启动→停止 ×5：无句柄/端口泄漏（任务管理器观察），无
       `%TEMP%` 遗留
 - [ ] 运行中直接关闭窗口：进程干净退出（这一步同时验证 panic hook 无误报）
+- [ ] 窗口尺寸：拖拽缩小不低于 720×480；播放中最小化后直接关闭 → 重启，
+      窗口不小于 720×480 且可正常起播
 
 ## 6. 安全与日志
 
 - [ ] RTSP token 型 URL 的展示为脱敏文本（UI 状态栏/错误信息不含完整 token）
-- [ ] stderr 日志与 `zapit-panic.log` 不出现完整凭据/token
+- [ ] stdout 重定向采集的应用日志（tracing + libmpv）与 `zapit-panic.log`
+      不出现完整凭据/token
 - [ ] 防火墙首次弹窗：仅允许本机回环监听即可运行（127.0.0.1 随机端口）
 
 ## 7. 许可证核对（若对外分发）

@@ -7,6 +7,9 @@
 //! - 会话关闭时删除目录（分片由 hlssink2 滚动删除，这里兜底清场）。
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::owner_lock;
 
 /// 一个活跃 HLS 会话的路径与 URL 信息（可 Clone，供协调层持有）。
 #[derive(Debug, Clone)]
@@ -25,6 +28,9 @@ pub struct HlsSession {
 
 impl HlsSession {
     /// 在 `root` 下创建独立会话目录。目录名 = 不可预测令牌。
+    ///
+    /// 应经 [`crate::HlsRuntime::open_session`] 调用：直接创建的目录不带归属锁，
+    /// 会被遗留目录清理（见 [`sweep_stale_sessions`]）视为无主。
     pub fn create(root: &Path, addr: std::net::SocketAddr) -> Result<Self, crate::HlsError> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let dir = root.join(&token);
@@ -81,6 +87,41 @@ impl HlsSession {
 /// 就绪检测逻辑的独立入口，供单元测试直接喂播放列表文本。
 pub fn first_complete_segment_in(playlist_text: &str, dir: &Path) -> Option<PathBuf> {
     HlsSession::first_complete_segment(playlist_text, dir)
+}
+
+/// 清理 `root` 下无主的会话目录，返回（已删除, 删除失败）。
+///
+/// 无主 = 归属锁未被持有（含没有锁文件的旧版遗留目录），且目录在 `min_age`
+/// 内未改动过。宽限期避开 `open_session` 建目录与加锁之间的窗口；活跃会话
+/// 只要锁仍被持有就不会被动。符号链接/联接点不进入、不删除；单项失败只跳过。
+pub(crate) fn sweep_stale_sessions(root: &Path, min_age: Duration) -> (usize, usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (0, 0);
+    };
+    let now = SystemTime::now();
+    let (mut removed, mut failed) = (0, 0);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // symlink_metadata：is_dir() 对链接/联接点为 false
+        if !meta.is_dir() || owner_lock::is_held(&path) {
+            continue;
+        }
+        let fresh = meta
+            .modified()
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age < min_age));
+        if fresh {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed += 1,
+        }
+    }
+    (removed, failed)
 }
 
 #[cfg(test)]

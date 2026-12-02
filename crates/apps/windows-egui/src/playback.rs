@@ -15,6 +15,7 @@
 //! - 每次重连为全新生产会话与全新 HLS 会话（旧行为不续写）；
 //! - 达到上限进入明确错误状态；用户可随时停止取消重连。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hls_player::{MpvPlayer, PlayerCommand, PlayerEvent};
@@ -69,7 +70,10 @@ pub enum SourceSpec {
 }
 
 pub struct Coordinator {
-    runtime: Option<HlsRuntime>,
+    /// 本机 HLS 服务：随协调器创建（应用启动即建），退出时停机。
+    runtime: HlsRuntime,
+    /// 会话根目录（运行时创建时取定，此后会话都在其下）。
+    session_root: PathBuf,
     session: Option<hls_runtime::HlsSession>,
     production: Option<ProductionHandle>,
     /// 已收敛待 join 的生产句柄
@@ -99,8 +103,13 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new() -> Self {
+        // 端口 0 由系统分配，失败仅见于系统资源耗尽
+        let session_root = hls_runtime::default_session_root();
+        let runtime = HlsRuntime::new(session_root.clone())
+            .expect("本机 HLS 服务启动失败 (127.0.0.1 随机端口)");
         Self {
-            runtime: None,
+            runtime,
+            session_root,
             session: None,
             production: None,
             finished: None,
@@ -171,16 +180,6 @@ impl Coordinator {
         self.error = None;
         self.status = "切换频道…".into();
         Ok(())
-    }
-
-    fn runtime_mut(&mut self) -> &mut HlsRuntime {
-        if self.runtime.is_none() {
-            self.runtime = Some(
-                HlsRuntime::new(hls_runtime::default_session_root())
-                    .expect("HTTP 服务启动失败 (127.0.0.1 随机端口)"),
-            );
-        }
-        self.runtime.as_mut().expect("runtime 已初始化")
     }
 
     /// 启动 RTP 生产会话（要求 Idle/Error；播放器由调用方先就绪）。
@@ -266,8 +265,8 @@ impl Coordinator {
         };
 
         let session = self
-            .runtime_mut()
-            .open_session(&hls_runtime::default_session_root())
+            .runtime
+            .open_session(&self.session_root)
             .map_err(|e| e.to_string())?;
         let target = media_core::HlsTarget {
             playlist_path: session.playlist_path.clone(),
@@ -612,8 +611,8 @@ impl Coordinator {
     }
 
     fn cleanup_session(&mut self) {
-        if let (Some(rt), Some(session)) = (&self.runtime, self.session.take()) {
-            rt.close_session(&session);
+        if let Some(session) = self.session.take() {
+            self.runtime.close_session(&session);
         }
     }
 
@@ -647,9 +646,7 @@ impl Coordinator {
         }
         self.finish_join();
         self.cleanup_session();
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown();
-        }
+        self.runtime.shutdown();
         if let Some(p) = player {
             p.dispose(None);
         }
