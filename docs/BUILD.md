@@ -17,7 +17,11 @@ cargo build --release                # 发布构建（thin LTO）
 ```
 
 - 前置条件见 [ENVIRONMENT.md](ENVIRONMENT.md)。
-- `build.rs` **定向复制** GStreamer DLL 到 `target/<profile>/`：
+- `build.rs` **定向复制** GStreamer DLL 到 `target/<profile>/`（仅 Windows
+  目标；交叉编译到其他平台时不做任何事）：
+  - 安装根不写死：依次取 `PKG_CONFIG_PATH` 中含 `gstreamer-1.0.pc` 的目录
+    的上两级、安装包自动设置的 `GSTREAMER_1_0_ROOT_MSVC_X86_64`；都找不到
+    则告警并跳过复制（此时运行需自行把 GStreamer bin 加进 PATH）；
   - 插件：白名单（代码实际使用的元素 + rtspsrc/hlssink2 运行时隐含
     依赖 + 测试模拟源元件，`PLUGIN_ALLOWLIST` 共 21 个），天然排除
     残缺的 `gstpython.dll`（堆损坏根因，见已知问题 1）；
@@ -30,8 +34,10 @@ cargo build --release                # 发布构建（thin LTO）
     时报"创建元素失败"，回补即可）；
   - `main.rs` 把 `GST_PLUGIN_SYSTEM_PATH` 指向 exe 旁插件目录——
     双击启动无需系统 PATH。
-- **分发注意**：`libmpv-2.dll` 不由 build.rs 复制，需随 exe 分发（取自
-  mpv-dev-lgpl 包）。
+- **分发注意**：`libmpv-2.dll` 在开发构建时由 hls-player 的 build.rs 从
+  `MPV_DEV_DIR` 复制到 `target/<profile>/`，**对外分发**仍须随 exe 携带
+  （取自 mpv-dev-lgpl 包）；MSVC 导入库 `mpv.lib` 用
+  `scripts/gen_mpv_import_lib.ps1` 生成（见 ENVIRONMENT.md）。
 
 ## 运行
 
@@ -118,18 +124,28 @@ cargo build --release                # 发布构建（thin LTO）
   `mpv_render_context_render()` 取帧，就丢弃该帧并打印，不是错误。起播瞬间
   1–2 条（首帧渲染器初始化）、窗口最小化期间约每秒 4–5 条（eframe 对最小化
   窗口只跑 `logic()`、不执行绘制回调）均属预期，音频与播放不受影响；
-- panic 兜底：exe 旁 `zapit-panic.log`（追加写，含 backtrace）。
+- panic 兜底：`%LOCALAPPDATA%\Zapit\logs\zapit-panic.log`（追加写，含
+  backtrace；该目录建不出来时回落到 exe 旁同名文件）。
 
 ## 测试
 
 ```bash
-export PATH="/c/Program Files/gstreamer/1.0/msvc_x86_64/bin:$PATH"
-cargo test --workspace
+export PATH="$(cygpath -u "$GSTREAMER_1_0_ROOT_MSVC_X86_64")/bin:$PATH"   # Git Bash，见 ENVIRONMENT.md
+cargo test --workspace          # 单元测试 + 默认运行的集成测试
+scripts/run_gated_tests.sh      # GStreamer 集成套件（逐用例独立进程）
 ```
 
-- `media-core` 单元 + 集成测试（RTP 组播重放、RTSP 全链/负路径，本地
-  gst-rtsp-server 模拟源）；
-- `hls-runtime` 单元测试；
+- `media-core`、`hls-runtime`、`windows-egui` 的单元测试默认运行；
+- `media-core` 的 GStreamer 集成测试（`tests/rtsp.rs` 17 个、
+  `tests/production.rs` 1 个：RTP 全链、RTSP 全链/负路径，本地
+  gst-rtsp-server 模拟源）一律标 `#[ignore]`——默认 `cargo test` 只编译
+  不运行，不虚报通过。经 `scripts/run_gated_tests.sh` 运行：用例清单自动
+  枚举，逐用例独立进程（原因见已知问题 2），日志在 `target/gated-logs/`；
+- 测试只加载 build.rs 定向复制的插件：`media_core::ensure_gstreamer` 按测试
+  二进制的位置找到 `target/<profile>/gstreamer-plugins/` 并设置
+  `GST_PLUGIN_SYSTEM_PATH`。目录不存在时 media-core 的测试退回系统默认
+  搜索路径（门控脚本会先检查该目录并提示先构建），lifecycle 测试直接
+  失败并提示先构建；
 - `windows-egui` 生命周期集成测试（`tests/lifecycle.rs`）：连续启停 /
   最后请求换台 / 手动停止取消待切换 / 中断重连 / 重试上限——无头驱动
   Coordinator（播放器传 `None`），依赖本地模拟源，全程约 2 分钟。
@@ -163,14 +179,26 @@ cargo test --workspace
    插件目录 → 偶发无声退出（无 WER 记录）；测试二进制扫描安装目录 →
    偶发 `STATUS_HEAP_CORRUPTION`。对照实验（作废注册表缓存强制扫描
    ×10）：含该插件损坏 3 次，剔除后 0 次（其余 270 个插件完全相同）。
-   缓解：build.rs 改为白名单复制（该插件天然不在名单；测试门控脚本
-   与 lifecycle 测试均预置定向插件目录的 `GST_PLUGIN_SYSTEM_PATH`）。
+   缓解：build.rs 改为白名单复制（该插件天然不在名单；`media_core::ensure_gstreamer`
+   在 GStreamer 初始化前把 `GST_PLUGIN_SYSTEM_PATH` 指向定向插件目录，见“测试”
+   一节）。
    修复后 zapit 启动循环 20/20 存活、门控 11/11 通过。可选的环境级措施
    （需管理员）：将系统插件目录中的该文件改名 `.disabled`。
-   取证设施保留：WER LocalDumps 钩子（注册表
-   `HKCU:\...\Windows Error Reporting\LocalDumps\zapit.exe`）+
-   panic hook（exe 旁 `zapit-panic.log`）；若再现崩溃，转储用
-   Debugging Tools 的 cdb 分析（`cdb -c "g; !analyze -v; q"`）。
+   若需再做崩溃取证：Rust panic 看“日志”一节的 panic 日志；原生层崩溃
+   （如原生库调用 `abort()`——2026-12-02 出现过一次，事件日志只有一行记录，
+   没有转储就查不到调用方）panic hook 抓不到，只能靠 WER LocalDumps 的
+   转储，用时临时开启（需管理员，用完删除）：
+
+   ```powershell
+   New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Zapit\dumps" | Out-Null
+   $k = "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\zapit.exe"
+   reg add $k /v DumpFolder /t REG_EXPAND_SZ /d "%LOCALAPPDATA%\Zapit\dumps" /f
+   reg add $k /v DumpType /t REG_DWORD /d 2 /f      # 2 = 完整转储
+   # 取证结束：
+   reg delete $k /f
+   ```
+
+   转储用 Debugging Tools 的 cdb 分析（`cdb -c "g; !analyze -v; q"`）。
 2. **门控集成套件不得在单进程内整跑**：多套 gst-rtsp-server /
    生产线程同进程交叉时，整套运行会挂死或 `STATUS_HEAP_CORRUPTION`
    （2026-11-30 实测两形态皆有）；逐用例独立进程运行则全部稳定通过。
@@ -181,9 +209,10 @@ cargo test --workspace
    不代表同号 TCP 空闲，且 Windows 分配器短时间内倾向复用同号，重试次次
    撞同一被占端口。已修正为 RTSP 用 TCP 探测（`pick_free_tcp_port`）、
    RTP 源保留 UDP 探测；修正后连跑 15/15 零 attach 失败。
-3. **联调环境**：共享组播组（如 `239.61.4.176:1025`）上可能同时存在
-   现网真实流——本地模拟发送端必须使用独立组播组或单播地址，否则两路
-   TS 交织导致解析混乱。
+3. **联调环境**：共享组播组上可能同时存在现网真实流——本地模拟发送端
+   必须使用不与现网重合的组播组（源码与文档里的样例地址用
+   `239.255.0.1:1025`、单播 `192.0.2.10` 这类保留地址）或直接用单播地址，
+   否则两路 TS 交织导致解析混乱。
 4. **播放期间周期性 `GLib-GObject-CRITICAL`——根因已定位并修复
    （gstgio.dll 未入白名单）**：hlssink2 内部 sink 由运行时按名创建
    `giostreamsink`（宿主 `gstgio.dll`，创建结果不检查返回值）；白名单

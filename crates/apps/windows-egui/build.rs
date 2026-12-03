@@ -11,7 +11,7 @@
 //! 3. 已知残缺插件 gstpython.dll 天然不在白名单内（堆损坏根因，
 //!    见 docs/BUILD.md 已知问题）。
 //!
-//! 来源（由 PKG_CONFIG_PATH 推导，.cargo/config.toml 已设置）：
+//! 来源（安装根的定位见 `find_gst_root`，不假定本机安装位置）：
 //!   <GStreamer 根>\bin\*.dll               → 依赖闭包子集 → target/<profile>/
 //!   <GStreamer 根>\lib\gstreamer-1.0\*.dll → 白名单子集 → target/<profile>/gstreamer-plugins/
 //!   （运行时 main.rs 在 GStreamer 初始化前把 GST_PLUGIN_SYSTEM_PATH
@@ -63,16 +63,21 @@ const PLUGIN_ALLOWLIST: &[&str] = &[
     "gstx264.dll",          // x264enc（多 slice 回归源）
 ];
 
+/// GStreamer 安装包自动设置的安装根环境变量（MSVC x86_64）。
+const GST_ROOT_ENV: &str = "GSTREAMER_1_0_ROOT_MSVC_X86_64";
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
-
-    let Some(pkg_path) = std::env::var_os("PKG_CONFIG_PATH") else {
-        println!("cargo:warning=未设置 PKG_CONFIG_PATH：跳过 GStreamer DLL 复制（运行需自行设置 PATH）");
+    println!("cargo:rerun-if-env-changed={GST_ROOT_ENV}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        // 只有 Windows 应用需要随 exe 分发 GStreamer 运行时；交叉编译到
+        // 其他平台时（如 NAS 复用 media-core）不做任何事。
         return;
-    };
-    // PKG_CONFIG_PATH = <root>\lib\pkgconfig → 根目录 = 上两级
-    let pkg = PathBuf::from(pkg_path);
-    let Some(gst_root) = pkg.parent().and_then(|p| p.parent()) else {
+    }
+    let Some(gst_root) = find_gst_root() else {
+        println!(
+            "cargo:warning=未找到 GStreamer 安装根（依次查找 PKG_CONFIG_PATH 中含 gstreamer-1.0.pc 的目录、环境变量 {GST_ROOT_ENV}）：跳过 GStreamer DLL 复制（运行需自行设置 PATH，见 docs/ENVIRONMENT.md）"
+        );
         return;
     };
     let bin_dir = gst_root.join("bin");
@@ -205,6 +210,34 @@ fn main() {
         copied_bins,
         copied_plugins.len()
     );
+}
+
+/// 定位 GStreamer 安装根（含 `bin\` 与 `lib\gstreamer-1.0\`），不假定本机
+/// 安装位置。
+///
+/// 依次尝试：
+/// 1. `PKG_CONFIG_PATH` 中第一个含 `gstreamer-1.0.pc` 的目录上溯两级
+///    （`<根>\lib\pkgconfig`）——gstreamer-rs 链接的就是这一套安装，复制
+///    的运行时库与之一致；逐项检查，`PKG_CONFIG_PATH` 有多项时同样成立；
+/// 2. 安装包自动设置的环境变量 `GSTREAMER_1_0_ROOT_MSVC_X86_64`。
+fn find_gst_root() -> Option<PathBuf> {
+    let is_gst_root =
+        |root: &Path| root.join("bin").is_dir() && root.join("lib").join("gstreamer-1.0").is_dir();
+    if let Some(pkg_path) = std::env::var_os("PKG_CONFIG_PATH") {
+        for dir in std::env::split_paths(&pkg_path) {
+            if !dir.join("gstreamer-1.0.pc").is_file() {
+                continue;
+            }
+            if let Some(root) = dir.parent().and_then(Path::parent)
+                && is_gst_root(root)
+            {
+                return Some(root.to_path_buf());
+            }
+        }
+    }
+    std::env::var_os(GST_ROOT_ENV)
+        .map(PathBuf::from)
+        .filter(|root| is_gst_root(root))
 }
 
 /// 从 OUT_DIR（target/<profile>/build/<crate>-<hash>/out）定位 target/<profile>。

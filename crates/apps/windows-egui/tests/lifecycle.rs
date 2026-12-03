@@ -117,25 +117,20 @@ fn init_test_env() {
             ))
             .with_test_writer()
             .try_init();
-        // 防护：避免扫描系统全量插件目录——其中残缺的 gstpython.dll 在
-        // 进程内注册扫描时以约 30% 概率损坏堆（见 docs/BUILD.md 已知问题）。
-        // 优先使用 build.rs 白名单复制产物（无 gstpython）。
-        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
-            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            let targeted = manifest
-                .join("../../../target/debug/gstreamer-plugins")
-                .canonicalize()
-                .unwrap_or_else(|_| manifest.join("../../../target/debug/gstreamer-plugins"));
-            if targeted.is_dir() {
-                // SAFETY：测试初始化早期、GStreamer 初始化前；单次写入。
-                unsafe {
-                    std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &targeted);
-                }
-            }
-        }
-        // 必须经 media_core 的初始化（设置 GST_PLUGIN_SYSTEM_PATH 后再 init）；
-        // 直接 gstreamer::init() 会因插件注册表缺失丢 rtspsrc 等工厂。
+        // 必须经 media_core 的初始化：它先把 GST_PLUGIN_SYSTEM_PATH 指向
+        // build.rs 白名单复制的定向插件目录（target/<profile>/gstreamer-plugins），
+        // 再 init；直接 gstreamer::init() 会因插件注册表缺失丢 rtspsrc 等工厂。
         media_core::ensure_gstreamer().expect("GStreamer 初始化（需 GStreamer bin 在 PATH）");
+        // 防护校验：本 crate 的测试不得退回全量系统插件目录——其中残缺的
+        // gstpython.dll 在进程内注册扫描时以约 30% 概率损坏堆（见 docs/BUILD.md
+        // 已知问题）。定向目录缺失说明还没构建过，明确失败而不是静默回落。
+        if cfg!(windows) {
+            assert!(
+                std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_some(),
+                "未找到定向插件目录：先执行 `cargo build --workspace`\
+                 （本 crate 的 build.rs 负责复制插件），并留意其输出的告警"
+            );
+        }
         // 向默认注册表补注册 appsrc/appsink 元素工厂：产品经
         // gst_app::AppSrc::builder（库 GType 实例化）不需要插件注册，
         // 但本文件的 in-process gst-rtsp-server 以 factory 方式创建

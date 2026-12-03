@@ -19,6 +19,19 @@ fn panic_timestamp() -> String {
     format!("epoch={secs}.{:03}", now.subsec_millis())
 }
 
+/// panic 日志的落点：用户数据目录 `%LOCALAPPDATA%\Zapit\logs\`（exe 目录
+/// 可能不可写，如装在 Program Files 下）；目录建不出来时回落到 exe 旁。
+fn panic_log_path() -> Option<std::path::PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local).join("Zapit").join("logs");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return Some(dir.join("zapit-panic.log"));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("zapit-panic.log"))
+}
+
 fn main() -> eframe::Result<()> {
     // 开发运行时：build.rs 已把 GStreamer 插件复制到 exe 旁 gstreamer-plugins/。
     // 双击启动时无系统 PATH，需在 GStreamer 初始化前设置插件搜索路径。
@@ -43,7 +56,8 @@ fn main() -> eframe::Result<()> {
         .init();
 
     // panic 兜底落盘：偶发的进程无声退出（无 tracing 日志）需要现场证据。
-    // tracing 订阅可能因 flush 时机丢失最后一条，这里直接追加到 exe 旁文件。
+    // tracing 订阅可能因 flush 时机丢失最后一条，这里直接追加写入文件
+    // （落点见 `panic_log_path`）。
     std::panic::set_hook(Box::new(|info| {
         let msg = format!(
             "[{}] panic: {info}\nbacktrace:\n{:?}\n",
@@ -51,18 +65,14 @@ fn main() -> eframe::Result<()> {
             std::backtrace::Backtrace::force_capture()
         );
         tracing::error!("{msg}");
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let path = dir.join("zapit-panic.log");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    use std::io::Write;
-                    let _ = f.write_all(msg.as_bytes());
-                }
-            }
+        if let Some(path) = panic_log_path()
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
         }
     }));
 

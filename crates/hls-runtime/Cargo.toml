@@ -3,6 +3,7 @@ name = "hls-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "HLS 会话目录、本机 HTTP 服务、就绪检测与分片生命周期管理"
 
 [dependencies]

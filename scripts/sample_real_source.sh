@@ -1,14 +1,17 @@
 #!/bin/bash
 # 受控真实源采样：一次 token 窗口内完整取证。
 # 用法: scripts/sample_real_source.sh <RTSP_URL> [运行秒数=300]
+# 可选: ZAPIT_ZAPIT_EXE 指定被测 zapit.exe（默认 target/debug/zapit.exe）
 # 产物: test-output/sample-<ts>/{zapit.log, segments/, playlist-*.m3u8, manifest.sha256, watcher.log}
 # 注意: 最后一个 segment 可能是停止时截断的半成品，分析时排除（manifest 标注）。
 
 set -u
 URL="${1:?用法: sample_real_source.sh <RTSP_URL> [秒数]}"
 DUR="${2:-300}"
-REPO=/c/Users/YYCrazy/Documents/Workspaces/zapit
-EXE="$REPO/target/debug/zapit.exe"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+EXE="${ZAPIT_ZAPIT_EXE:-$REPO/target/debug/zapit.exe}"
+# 会话根目录与应用一致（hls-runtime 的 default_session_root：系统临时目录/zapit-hls）
+SESSION_ROOT="${TMPDIR:-${TMP:-${TEMP:-/tmp}}}/zapit-hls"
 TS=$(date +%Y%m%d-%H%M%S)
 OUT="$REPO/test-output/sample-$TS"
 SEGD="$OUT/segments"
@@ -20,7 +23,7 @@ ZAPIT_RTSP="$URL" ZAPIT_RTSP_TRANSPORT=tcp "$EXE" > "$OUT/zapit.log" 2>&1 &
 APP_PID=$!
 
 sleep 4
-SESSION=$(ls -dt /c/Users/YYCrazy/AppData/Local/Temp/zapit-hls/*/ 2>/dev/null | head -1)
+SESSION=$(ls -dt "$SESSION_ROOT"/*/ 2>/dev/null | head -1)
 if [ -z "$SESSION" ]; then
   echo "[$(date +%T)] 错误: 未发现 HLS 会话目录，zapit 可能启动失败"; kill $APP_PID 2>/dev/null
   tail -20 "$OUT/zapit.log"; exit 1
@@ -42,7 +45,7 @@ while [ $SECONDS -lt $END ]; do
       ZAPIT_RTSP="$URL" ZAPIT_RTSP_TRANSPORT=tcp "$EXE" >> "$OUT/zapit.log" 2>&1 &
       APP_PID=$!
       sleep 4
-      SESSION=$(ls -dt /c/Users/YYCrazy/AppData/Local/Temp/zapit-hls/*/ 2>/dev/null | head -1)
+      SESSION=$(ls -dt "$SESSION_ROOT"/*/ 2>/dev/null | head -1)
     fi
   fi
   [ -d "$SESSION" ] && cp -n "$SESSION"seg*.ts "$SEGD/" 2>/dev/null
@@ -52,9 +55,11 @@ while [ $SECONDS -lt $END ]; do
   sleep 1
 done
 
-# 停止并等待会话目录收敛
-kill $APP_PID 2>/dev/null; sleep 3
-taskkill //F //IM zapit.exe >/dev/null 2>&1
+# 停止并等待会话目录收敛。只结束本脚本启动的进程（不按映像名结束，
+# 以免误杀同时运行的其他 zapit 实例）。
+kill "$APP_PID" 2>/dev/null; sleep 3
+kill -9 "$APP_PID" 2>/dev/null
+wait "$APP_PID" 2>/dev/null
 
 # 最后一次全量复制 + 清单（最后一个 segment 标注为可能截断）
 [ -d "$SESSION" ] && cp -n "$SESSION"seg*.ts "$SEGD/" 2>/dev/null

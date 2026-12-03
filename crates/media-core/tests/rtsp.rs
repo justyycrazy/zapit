@@ -1,9 +1,9 @@
 //! 集成测试：本地模拟 RTSP 服务 → media-core RTSP 生产链。
 //!
-//! 运行条件：`ZAPIT_GST_ITEST=1` + 本机 GStreamer；与 production.rs
-//! 共用门控约定。**请用 `scripts/run_gated_tests.sh` 运行**（逐用例
-//! 独立进程）——整套房在单进程内运行会挂死/堆损坏（见 docs/BUILD.md
-//! 已知问题 2）。新增用例时同步更新脚本的 TESTS 列表。
+//! 运行条件：本机 GStreamer。用例一律标 `#[ignore]`——默认 `cargo test`
+//! 只编译不运行（不虚报通过），用例清单由脚本自动枚举。**请用
+//! `scripts/run_gated_tests.sh` 运行**（逐用例独立进程）——整套房在
+//! 单进程内运行会挂死/堆损坏（见 docs/BUILD.md 已知问题 2）。
 //!
 //! 覆盖矩阵：
 //! - TCP 成功（真实 gst-rtsp-server，MP2T 工厂）→ 全链 HLS + 停止
@@ -31,10 +31,6 @@ use media_core::config::{RtspSourceConfig, SourceConfig, TransportMode};
 use media_core::error::ProductionError;
 use media_core::{AudioCodec, HlsOutputSpec, HlsTarget, ProductionEvent, start_production};
 
-fn itest_enabled() -> bool {
-    std::env::var("ZAPIT_GST_ITEST").as_deref() == Ok("1")
-}
-
 fn init_logging() {
     use gstreamer::glib::prelude::StaticType as _;
     let _ = tracing_subscriber::fmt()
@@ -44,6 +40,9 @@ fn init_logging() {
         )
         .with_target(true)
         .try_init();
+    // 经 media_core 初始化：它先把 GST_PLUGIN_SYSTEM_PATH 指向 build.rs 定向
+    // 复制的插件目录（隔离全量系统插件目录里会损坏堆的 gstpython.dll），
+    // 再执行 GStreamer 初始化。
     media_core::ensure_gstreamer().expect("gstreamer init");
     // 向默认注册表补注册 appsrc/appsink 元素工厂。产品经
     // gst_app::AppSrc::builder（库 GType 直接实例化）不需要插件注册，
@@ -424,22 +423,16 @@ fn run_aac_ts_case(
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_aac_ts_passthrough() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_aac_ts_passthrough（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     // AAC-LC 48k/2ch 源：达标 → 直通分支（输出规格与源一致）
     run_aac_ts_case("aacts-pass", MP2T_LAUNCH_AAC, (48000, 2));
     eprintln!("PASS: AAC-in-TS 达标源直通（描述符 AAC + 48k/2ch）");
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_aac_ts_transcoded() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_aac_ts_transcoded（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     // 44.1kHz/单声道 AAC 源：未达标 → 转码归一分支（输出必须为 48k/2ch；
     // 若误走直通，输出将是 44100/1，断言即失败）
     run_aac_ts_case("aacts-trans", MP2T_LAUNCH_AAC_44K_MONO, (48000, 2));
@@ -548,11 +541,8 @@ fn probe_aac_spec(segment: &std::path::Path) -> Option<(i32, i32)> {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_mp2_44100_mono_normalized() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_mp2_44100_mono_normalized（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH_44K_MONO);
@@ -621,13 +611,10 @@ fn rtsp_mp2_44100_mono_normalized() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_fragment_delete_survives() {
     use std::os::windows::fs::OpenOptionsExt;
 
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_fragment_delete_survives（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH);
@@ -727,11 +714,8 @@ fn rtsp_fragment_delete_survives() {
 // ==================== 正路径：TCP 成功 → 全链 ====================
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_tcp_full_chain() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_tcp_full_chain（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH);
@@ -798,11 +782,8 @@ fn rtsp_tcp_full_chain() {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_auto_negotiates() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_auto_negotiates（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH);
@@ -838,11 +819,8 @@ fn rtsp_auto_negotiates() {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_udp_mode_explicit() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_udp_mode_explicit（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(MP2T_LAUNCH);
@@ -922,11 +900,8 @@ const H264_AAC_ES_LAUNCH_LONG_GOP: &str = "( \
     audioconvert ! avenc_aac bitrate=128000 ! aacparse ! rtpmp4gpay name=pay1 pt=97 )";
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_es_h264_aac_full_chain() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_es_h264_aac_full_chain（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(H264_AAC_ES_LAUNCH);
@@ -1047,22 +1022,16 @@ fn run_es_aac_case(case_id: &str, launch: &str, expect_spec: (i32, i32)) {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_es_aac_passthrough() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_es_aac_passthrough（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     // AAC-LC 48k/2ch ES 源：达标 → 直通分支（输出规格与源一致）
     run_es_aac_case("es-pass", H264_AAC_ES_LAUNCH, (48000, 2));
     eprintln!("PASS: ES 达标源直通（描述符 AAC + 48k/2ch）");
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_es_aac_transcoded() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_es_aac_transcoded（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     // 44.1kHz/单声道 ES 源：未达标 → 转码归一分支（输出必须为 48k/2ch；
     // 若误走直通，输出将是 44100/1，断言即失败）
     run_es_aac_case("es-trans", H264_AAC_ES_LAUNCH_44K_MONO, (48000, 2));
@@ -1070,11 +1039,8 @@ fn rtsp_es_aac_transcoded() {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_es_video_sps_gate_mid_join() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_es_video_sps_gate_mid_join（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     // 验证 ES 视频 SPS 门控在"中途加入"时放行：长 GOP（10s）+ 流内不重复
     // SPS，第二个客户端在媒体运行 >11s 后接入（距上一个 IDR 边界 ~1s，
     // 距下一个 ~9s）。门控须依靠 rtph264depay 从 SDP codec_data 注入的
@@ -1148,11 +1114,8 @@ fn rtsp_es_video_sps_gate_mid_join() {
 // ==================== SDP/编码不支持（H.264 ES 直推） ====================
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_h264_es_reported_unsupported() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_h264_es_reported_unsupported（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(H264_ES_LAUNCH);
@@ -1196,11 +1159,8 @@ fn rtsp_h264_es_reported_unsupported() {
 // ==================== 负路径（假服务器） ====================
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_connect_refused() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_connect_refused（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let port = pick_free_tcp_port(); // 无监听者
@@ -1232,11 +1192,8 @@ fn rtsp_connect_refused() {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_transport_unsupported_udp() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_transport_unsupported_udp（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let port = spawn_fake_server(FakeMode::TransportDeny);
@@ -1277,11 +1234,8 @@ fn rtsp_transport_unsupported_udp() {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_play_no_media_times_out() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_play_no_media_times_out（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let port = spawn_fake_server(FakeMode::PlaySilent);
@@ -1319,11 +1273,8 @@ fn rtsp_play_no_media_times_out() {
 }
 
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_auth_failure() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_auth_failure（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let port = spawn_fake_server(FakeMode::Auth);
@@ -1465,11 +1416,8 @@ fn scan_segment_video_pes(path: &std::path::Path) -> Vec<(bool, Option<u64>, u8,
 /// 3) 每个视频 PES 以 AUD 开头且含 VCL（AU 聚合生效的证据；
 ///    未聚合时 slice 2-4 会成为无 AUD 无 PTS 的独立 PES）。
 #[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_es_multislice_au_alignment() {
-    if !itest_enabled() {
-        eprintln!("SKIP: rtsp_es_multislice_au_alignment（未设置 ZAPIT_GST_ITEST=1）");
-        return;
-    }
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(MULTISLICE_ES_LAUNCH);

@@ -35,32 +35,39 @@ pub fn ensure_gstreamer() -> Result<(), ProductionError> {
     gstreamer::init().map_err(|e| ProductionError::PipelineBuild(format!("GStreamer 初始化失败: {e}")))
 }
 
-/// 未显式配置插件路径时，探测常见位置并设置 GST_PLUGIN_SYSTEM_PATH。
+/// 未显式配置插件路径时，探测构建脚本定向复制的 `gstreamer-plugins/` 并
+/// 设置 GST_PLUGIN_SYSTEM_PATH。
 ///
-/// 探测与平台无关，依次看三处：exe 旁的 `gstreamer-plugins/`（Windows 构建
-/// 时 build.rs 把运行时所需插件复制到这里——进程从 target 目录加载了本地
-/// 副本的 libgstreamer 时，按 DLL 位置推导的插件目录会失效）、其上一级
-/// 目录的 `gstreamer-plugins/`、以及 `PKG_CONFIG_PATH` 上两级推导的
-/// `lib/gstreamer-1.0`（<安装根>/lib/pkgconfig → <安装根>/lib/gstreamer-1.0）。
-/// 都不存在则不设置，沿用 GStreamer 默认搜索路径（Linux 发行版包的常态）。
+/// 探测与平台无关，按 exe 位置依次看三处（都是 Windows 开发构建的产物
+/// 布局）：exe 旁（分发的 zapit.exe——进程从 target 目录加载了本地副本的
+/// libgstreamer 时，按 DLL 位置推导的插件目录会失效）；exe 的上一级
+/// （`target/<profile>/deps/` 下的测试二进制）；沿 exe 向上找到的 `build`
+/// 目录的上一级（cargo 把测试二进制放在 `target/<profile>/build/…/out/`
+/// 时即 `target/<profile>/`，与 build.rs 定位 OUT_DIR 的方式对称）。都不
+/// 存在则不设置，沿用 GStreamer 默认搜索路径（Linux 发行版包的常态；自行
+/// 构建到自定义前缀时默认路径在 GStreamer 构建期已确定）。不从构建期变量
+/// （如 `PKG_CONFIG_PATH`）推导——那是开发环境才有的变量，且会把搜索路径
+/// 指向全量系统插件目录。
 fn ensure_plugin_path() {
     if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_some() {
         return;
     }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("gstreamer-plugins"));
-            if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("gstreamer-plugins"));
-            }
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join("gstreamer-plugins"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("gstreamer-plugins"));
         }
-    }
-    if let Ok(pc) = std::env::var("PKG_CONFIG_PATH") {
-        // PKG_CONFIG_PATH = <安装根>/lib/pkgconfig → <安装根>/lib/gstreamer-1.0
-        let p = std::path::PathBuf::from(pc);
-        if let Some(root) = p.parent().and_then(|l| l.parent()) {
-            candidates.push(root.join("lib").join("gstreamer-1.0"));
+        if let Some(build) = dir
+            .ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "build"))
+        {
+            if let Some(profile) = build.parent() {
+                candidates.push(profile.join("gstreamer-plugins"));
+            }
         }
     }
     for c in candidates {

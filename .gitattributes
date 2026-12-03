@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# 仓库脚本：bash 脚本固定 LF（Windows 侧 autocrlf 检出成 CRLF 后，Linux/WSL
+# 下会报 $'\r' 语法错误）；PowerShell 脚本固定 CRLF
+*.sh text eol=lf
+*.ps1 text eol=crlf

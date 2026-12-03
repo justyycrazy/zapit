@@ -158,16 +158,16 @@ mod tests {
 
     #[test]
     fn parses_rtp_url() {
-        let cfg = SourceConfig::from_url("rtp://239.61.4.176:1025").expect("合法 rtp URL");
+        let cfg = SourceConfig::from_url("rtp://239.255.0.1:1025").expect("合法 rtp URL");
         let SourceConfig::Rtp(r) = cfg else {
             panic!("应为 RTP 变体");
         };
-        assert_eq!(r.addr.to_string(), "239.61.4.176:1025");
+        assert_eq!(r.addr.to_string(), "239.255.0.1:1025");
     }
 
     #[test]
     fn multicast_url_enables_port_reuse() {
-        let cfg = RtpSourceConfig::from_rtp_url("rtp://239.61.4.176:1025").expect("合法 rtp URL");
+        let cfg = RtpSourceConfig::from_rtp_url("rtp://239.255.0.1:1025").expect("合法 rtp URL");
         assert!(cfg.is_multicast());
         assert!(cfg.reuse_addr, "组播地址默认复用端口");
     }
@@ -181,17 +181,17 @@ mod tests {
 
     #[test]
     fn parses_rtsp_url_with_credentials() {
-        let cfg = SourceConfig::from_url("rtsp://admin:secret123@192.168.1.64:554/cam?token=abc").expect("合法 rtsp URL");
+        let cfg = SourceConfig::from_url("rtsp://admin:secret123@192.0.2.10:554/cam?token=abc").expect("合法 rtsp URL");
         let SourceConfig::Rtsp(r) = cfg else {
             panic!("应为 RTSP 变体");
         };
         // 原始 URL 在内存保留（服务器要求的形态）
-        assert_eq!(r.url, "rtsp://admin:secret123@192.168.1.64:554/cam?token=abc");
+        assert_eq!(r.url, "rtsp://admin:secret123@192.0.2.10:554/cam?token=abc");
         // 脱敏摘要不含凭据与查询参数
         let d = r.display();
         assert!(!d.contains("secret123"));
         assert!(!d.contains("token=abc"));
-        assert!(d.starts_with("rtsp://192.168.1.64:554/cam"));
+        assert!(d.starts_with("rtsp://192.0.2.10:554/cam"));
     }
 
     #[test]

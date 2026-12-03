@@ -3,10 +3,11 @@ name = "media-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "RTP/RTSP 源接入、负载探测与 GStreamer 标准化 HLS 生产核心"
 
 [dependencies]
-# GStreamer Rust 绑定（0.25.x，配合本机 GStreamer 1.28 MSVC 运行时；ABI 稳定）
+# GStreamer Rust 绑定（0.25.x，配合 GStreamer 1.28 运行时；ABI 稳定）
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-rtsp = "0.25"

@@ -62,8 +62,8 @@ gstreamer-plugins\      # build.rs 复制的插件目录（随 target 目录分�
 ## 6. 安全与日志
 
 - [ ] RTSP token 型 URL 的展示为脱敏文本（UI 状态栏/错误信息不含完整 token）
-- [ ] stdout 重定向采集的应用日志（tracing + libmpv）与 `zapit-panic.log`
-      不出现完整凭据/token
+- [ ] stdout 重定向采集的应用日志（tracing + libmpv）与 panic 日志
+      （`%LOCALAPPDATA%\Zapit\logs\zapit-panic.log`，仅 panic 时产生）不出现完整凭据/token
 - [ ] 防火墙首次弹窗：仅允许本机回环监听即可运行（127.0.0.1 随机端口）
 
 ## 7. 许可证核对（若对外分发）

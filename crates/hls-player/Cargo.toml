@@ -3,6 +3,7 @@ name = "hls-player"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "libmpv HLS 播放器与 OpenGL Render API 渲染集成（只消费 HLS URL）"
 
 [dependencies]

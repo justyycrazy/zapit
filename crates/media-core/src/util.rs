@@ -62,8 +62,8 @@ mod tests {
     #[test]
     fn sanitizes_credentials_and_query() {
         assert_eq!(
-            sanitize_rtsp_url("rtsp://admin:pw@10.0.0.5:8554/live?session=xyz&k=1"),
-            "rtsp://10.0.0.5:8554/live"
+            sanitize_rtsp_url("rtsp://admin:pw@192.0.2.10:8554/live?session=xyz&k=1"),
+            "rtsp://192.0.2.10:8554/live"
         );
     }
 
@@ -117,7 +117,7 @@ pub struct RtspUrlParts {
 }
 
 /// 拆分 rtsp:// URL 的 path/query（仅支持标准 rtsp://host[:port]/path[?query]）。
-/// token 型服务（如 rtsp.rtsplink.com）的 query 必须在 SETUP 请求中保留。
+/// token 型服务（访问令牌放在 URL 查询串里）的 query 必须在 SETUP 请求中保留。
 pub fn split_rtsp_url_parts(url: &str) -> Option<RtspUrlParts> {
     let rest = url.strip_prefix("rtsp://")?;
     // 去掉 userinfo 后再拆 path
@@ -147,7 +147,7 @@ mod url_parts_tests {
 
     #[test]
     fn splits_path_and_query() {
-        let p = split_rtsp_url_parts("rtsp://rtsp.rtsplink.com/live/test?token=abc").expect("可解析");
+        let p = split_rtsp_url_parts("rtsp://cam.example/live/test?token=abc").expect("可解析");
         assert_eq!(p.abspath, "/live/test");
         assert_eq!(p.dir, "/live/");
         assert_eq!(p.query, "token=abc");

@@ -94,7 +94,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | 13 | 不泄露完整敏感 URL | ✅ 已验证 | sanitize/redact 全链 + 提交敏感串检查 |
 | 14 | 无 WebView/FFmpeg 进程/每客户端转码 | ✅ 已验证 | 架构约束 |
 | 15 | 不用 CPU RGBA 主路线 | ✅ 已验证 | 仅 FBO 合成路线 |
-| 16 | 测试如实区分三类状态 | ✅ 已验证 | 门控测试显式 SKIP；本文即对照 |
+| 16 | 测试如实区分三类状态 | ✅ 已验证 | 门控测试标 `#[ignore]`（默认不运行、不虚报）；本文即对照 |
 | — | 干净环境分发验证 | ⏳ 待执行 | 清单见 [CLEAN-ENV-CHECKLIST.md](CLEAN-ENV-CHECKLIST.md)，需目标机 |
 
 ## 七、测试资产
@@ -102,23 +102,26 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | 套件 | 数量 | 说明 |
 |------|------|------|
 | media-core 单元 | 39 | 配置/描述符/脱敏/错误分类/SPS 探测/视频 PTS 归一等 + **RTP 端口复用**（组播同端口可绑两个接收者、单播第二个绑定失败；组播 URL 默认复用、单播 URL 默认不复用） |
-| media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；**默认门控跳过**（`ZAPIT_GST_ITEST=1` 启用，不虚报） |
-| media-core `tests/production.rs` | 1 | RTP 全链；同门控 |
-| 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2） |
+| media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；标 `#[ignore]`（默认不运行、不虚报），经 `scripts/run_gated_tests.sh` 逐用例运行（Linux 上为 16 个：分片删除降级用例依赖 Windows 文件共享语义） |
+| media-core `tests/production.rs` | 1 | RTP 全链；标 `#[ignore]`，同一脚本运行 |
+| 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2）。2026-12-03 改为 `#[ignore]` 门控后复验：Windows 17 + 1 全量通过；Linux（WSL Ubuntu 26.04，GStreamer 1.28.2）16 + 1 全量通过，默认 `cargo test` 两平台均只编译不运行 |
 | hls-runtime 单元 | 11 | 会话/令牌/就绪检测 + 归属锁（持锁期间有主、句柄关闭后无主、无锁文件与残留锁文件均为无主）+ **遗留会话目录清理回归**（无主目录删除、持锁目录不动、宽限期内不动） |
 | windows-egui 单元 | 17 | 频道表解析/校验/选源与持久化往返（lib 12）；**窗口尺寸下限检查**（bin 5：打开时抬到 720×480、尺寸变化时再检查、最小化/未变化不动） |
 | windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |
 
 已知环境问题：测试二进制首次执行偶发 `STATUS_HEAP_CORRUPTION`（GStreamer
-插件注册扫描阶段，重跑自愈）与 zapit 偶发无声退出疑似同源——WER LocalDumps
-钩子已配置（见 BUILD.md 已知问题），等转储分析。
+插件注册扫描阶段，重跑自愈）与 zapit 偶发无声退出疑似同源——根因与缓解
+见 BUILD.md 已知问题 1（需要转储取证时，WER LocalDumps 的开启方法也在那里）。
 
 ## 八、遗留与后续
 
 **遗留（已知未解决）**：
 
-1. 偶发无声退出：后台运行约十次一遇，无日志；panic hook + WER 转储已就位待复现；
+1. 原生层崩溃偶发无声退出：启动期堆损坏的根因已定位并缓解（见 BUILD.md
+   已知问题 1）；2026-12-02 仍出现一次原生库 `abort()` 崩溃，无日志、原因
+   未定位。panic hook 只覆盖 Rust panic，原生层取证靠 WER LocalDumps 转储，
+   开启步骤见 BUILD.md 已知问题 1；
 2. UI 细节：错误态文案与重连倒计时的展示优化空间；
 3. 干净环境验证：清单就绪待目标机执行。
 

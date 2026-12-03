@@ -2,8 +2,9 @@
 //!
 //! libmpv2-sys 只声明 `cargo:rustc-link-lib=mpv`，不提供库搜索路径；
 //! 本脚本读取 MPV_DEV_DIR（指向 mpv-dev-lgpl 解压根目录），
-//! 并把 `<MPV_DEV_DIR>/msvc-lib`（内含由 dumpbin/lib.exe 生成的 mpv.lib）
-//! 加为 MSVC 链接搜索路径。运行期 libmpv-2.dll 由同一脚本复制到 target 输出目录旁。
+//! 并把 `<MPV_DEV_DIR>/msvc-lib`（内含 MSVC 导入库 mpv.lib，由仓库脚本
+//! scripts/gen_mpv_import_lib.ps1 从 libmpv-2.dll 生成）加为链接搜索路径。
+//! 运行期 libmpv-2.dll 由同一脚本复制到 target 输出目录旁。
 
 use std::{env, path::PathBuf};
 

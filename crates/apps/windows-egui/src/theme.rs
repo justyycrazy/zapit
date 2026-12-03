@@ -109,15 +109,25 @@ fn install_system_fonts(ctx: &egui::Context) {
         .families
         .entry(egui::FontFamily::Proportional)
         .or_default();
-    for (name, path) in [
-        ("zapit-microsoft-yahei", "C:\\Windows\\Fonts\\msyh.ttc"),
-        ("zapit-segoe-ui", "C:\\Windows\\Fonts\\segoeui.ttf"),
+    // 系统字体目录由 %WINDIR% 给出（不假定装在 C:\Windows）。读取失败只
+    // 影响对应字形回退，记一条告警即可。
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    for (name, file) in [
+        ("zapit-microsoft-yahei", "msyh.ttc"),
+        ("zapit-segoe-ui", "segoeui.ttf"),
     ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            definitions
-                .font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            proportional.insert(0, name.into());
+        let path = fonts_dir.join(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                definitions
+                    .font_data
+                    .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                proportional.insert(0, name.into());
+            }
+            Err(e) => tracing::warn!("读取系统字体失败 {}: {e}", path.display()),
         }
     }
     ctx.set_fonts(definitions);

@@ -11,6 +11,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+# 最低支持的 Rust 版本（MSRV）：各 crate 经 `rust-version.workspace = true` 继承
+rust-version = "1.100"
 
 [workspace.dependencies]
 thiserror = "2.0"

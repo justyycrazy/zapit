@@ -27,12 +27,13 @@ zapit 用 dev-HLS 模式直接播放该 URL 即可，无需任何代码改动。
 把它跑在 NAS 上的要点：
 
 1. **运行时**：NAS 需安装 GStreamer 1.28+（Linux 发行版包管理器提供）。
-   `media-core::ensure_gstreamer` 在未设置 `GST_PLUGIN_SYSTEM_PATH` 时会
-   探测插件目录，探测本身与平台无关（exe 旁 `gstreamer-plugins/`、其上一级
-   目录、`PKG_CONFIG_PATH` 推导的 `lib/gstreamer-1.0`）；发行版安装下这些
-   候选都不存在，沿用系统默认搜索路径，无需设置。运行环境若设置了
-   `PKG_CONFIG_PATH` 且推导目录存在（自行构建 GStreamer 到非系统前缀的
-   镜像常这样设置），则以该目录为准——该变量是替换默认搜索路径而非追加。
+   `media-core::ensure_gstreamer` 在未设置 `GST_PLUGIN_SYSTEM_PATH` 时会按
+   exe 位置探测构建脚本定向复制的 `gstreamer-plugins/`（exe 旁、其上一级、
+   以及 cargo 测试二进制所在的 `target/<profile>/`），探测本身与平台无关；
+   发行版安装下这些候选都不存在，沿用
+   系统默认搜索路径，无需设置。自行构建 GStreamer 到非系统前缀时默认搜索
+   路径在构建期已确定，同样无需设置；确需替换时显式设置
+   `GST_PLUGIN_SYSTEM_PATH`（该变量是替换默认搜索路径而非追加）。
 2. **构建**：Rust 交叉编译目标按 NAS 平台选择（如
    `aarch64-unknown-linux-gnu`），pkg-config 交叉配置 GStreamer；
    `libmpv`/egui 等播放侧依赖**不在** NAS 侧构建（只编 media-core +
