@@ -1,15 +1,15 @@
 //! RtpConnector：组播加入/退出、RTP 接收、预探测缓存与重放、超时与停止。
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::config::RtpSourceConfig;
 use crate::ProductionEvent;
+use crate::config::RtpSourceConfig;
 use crate::error::ProductionError;
 use crate::probe::{PayloadProber, ProbeOutcome, RtpMpegTsProber};
 
@@ -32,9 +32,9 @@ pub struct RtpConnector {
 impl RtpConnector {
     /// 绑定端口并加入组播（组播地址时）。
     pub fn open(cfg: &RtpSourceConfig, stop: Arc<AtomicBool>) -> Result<Self, ProductionError> {
-        let socket = bind_socket(&cfg)?;
+        let socket = bind_socket(cfg)?;
         if cfg.is_multicast() {
-            join_multicast(&socket, &cfg)?;
+            join_multicast(&socket, cfg)?;
         }
         Ok(Self {
             socket,
@@ -91,11 +91,14 @@ impl RtpConnector {
                         }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
                     // 首包超时判定
                     if first_at.is_none() {
                         // 未收到任何数据：从 open 起等待 cfg.receive_timeout
-                        // （首包前的超时由 loop 外层的 deadline 把关）
+                        // （首包前的超时由 deadline_elapsed 按 opened_at 判定）
                         if self.deadline_elapsed() {
                             return Err(ProductionError::ReceiveTimeout(
                                 self.cfg.receive_timeout.as_secs().max(1),
@@ -122,6 +125,7 @@ impl RtpConnector {
         &mut self,
         buffered: Vec<Vec<u8>>,
         mut push: impl FnMut(&[u8]) -> Result<(), ProductionError>,
+        mut idle: impl FnMut() -> Result<(), ProductionError>,
     ) -> Result<(), ProductionError> {
         for pkt in &buffered {
             if self.stop.load(Ordering::Acquire) {
@@ -129,6 +133,7 @@ impl RtpConnector {
             }
             push(pkt)?;
         }
+        let mut last_packet = Instant::now();
         let mut buf = [0u8; 65536];
         loop {
             if self.stop.load(Ordering::Acquire) {
@@ -136,14 +141,24 @@ impl RtpConnector {
             }
             match self.socket.recv_from(&mut buf) {
                 Ok((n, _)) => {
+                    last_packet = Instant::now();
                     push(&buf[..n])?;
                 }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    idle()?;
+                }
                 Err(e) => {
                     tracing::debug!("UDP recv 错误（忽略）: {e}");
+                    idle()?;
                 }
+            }
+            if last_packet.elapsed() >= self.cfg.media_timeout {
+                return Err(ProductionError::ReceiveTimeout(
+                    self.cfg.media_timeout.as_secs().max(1),
+                ));
             }
         }
     }
@@ -176,8 +191,16 @@ fn bind_socket(cfg: &RtpSourceConfig) -> Result<UdpSocket, ProductionError> {
             .set_reuse_address(true)
             .map_err(|e| ProductionError::UdpBind(e.to_string()))?;
     }
-    // 绑定通配地址以接收发往本机任意接口的数据（组播地址只用于 join）
-    let bind_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.addr.port());
+    let bind_ip = match cfg.addr.ip() {
+        std::net::IpAddr::V4(_) if cfg.is_multicast() => Ipv4Addr::UNSPECIFIED,
+        std::net::IpAddr::V4(addr) => addr,
+        std::net::IpAddr::V6(_) => {
+            return Err(ProductionError::InvalidConfig(
+                "RTP 当前仅支持 IPv4 地址".into(),
+            ));
+        }
+    };
+    let bind_addr = SocketAddr::new(bind_ip.into(), cfg.addr.port());
     socket
         .bind(&bind_addr.into())
         .map_err(|e| ProductionError::UdpBind(e.to_string()))?;
@@ -211,7 +234,10 @@ fn join_multicast(socket: &UdpSocket, cfg: &RtpSourceConfig) -> Result<(), Produ
         .map_err(|e| ProductionError::MulticastJoin(format!("{e}")))?;
     // 本机回环接收（模拟源同机发送时必需）
     let _ = socket.set_multicast_loop_v4(true);
-    tracing::info!("已加入组播 {group}:{port}（接口 {iface}）", port = cfg.addr.port());
+    tracing::info!(
+        "已加入组播 {group}:{port}（接口 {iface}）",
+        port = cfg.addr.port()
+    );
     Ok(())
 }
 
@@ -228,6 +254,7 @@ mod tests {
             interface: None,
             payload_mode: PayloadMode::Auto,
             receive_timeout: Duration::from_secs(10),
+            media_timeout: Duration::from_secs(12),
             reuse_addr,
         }
     }
@@ -256,5 +283,15 @@ mod tests {
             Err(ProductionError::UdpBind(_)) => {}
             other => panic!("不复用时第二个接收者应绑定失败，实际: {other:?}"),
         }
+    }
+
+    #[test]
+    fn streaming_times_out_when_packets_stop() {
+        let mut config = cfg("127.0.0.1:0", false);
+        config.media_timeout = Duration::from_millis(100);
+        let mut connector =
+            RtpConnector::open(&config, Arc::new(AtomicBool::new(false))).expect("打开 RTP 接收器");
+        let result = connector.replay_and_stream(Vec::new(), |_| Ok(()), || Ok(()));
+        assert!(matches!(result, Err(ProductionError::ReceiveTimeout(_))));
     }
 }

@@ -50,6 +50,8 @@ pub struct RtpSourceConfig {
     pub payload_mode: PayloadMode,
     /// 等待首个 RTP 包的超时（默认 10s）。
     pub receive_timeout: Duration,
+    /// 播放中最后一个 RTP 包后的断流超时（默认 12s）。
+    pub media_timeout: Duration,
     /// 端口复用（SO_REUSEADDR）：组播地址默认开启——同机多个接收者（如两个
     /// 实例同看一组）可绑同一端口，各自收到完整数据；单播地址默认关闭——
     /// 同端口已有接收者时绑定立即失败，而不是两边都"正常"却只有一边收到
@@ -73,18 +75,24 @@ impl RtpSourceConfig {
         if addr.port() == 0 {
             return Err(crate::ProductionError::InvalidConfig("端口不能为 0".into()));
         }
+        if !addr.is_ipv4() {
+            return Err(crate::ProductionError::InvalidConfig(
+                "RTP 当前仅支持 IPv4 地址".into(),
+            ));
+        }
         Ok(Self {
             addr,
             interface: None,
             payload_mode: PayloadMode::Auto,
             receive_timeout: Duration::from_secs(10),
+            media_timeout: Duration::from_secs(12),
             reuse_addr: addr.ip().is_multicast(),
         })
     }
 }
 
 /// RTSP 源配置。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RtspSourceConfig {
     /// 服务器要求的原始 RTSP URL（可能含敏感授权参数；仅内存保留，不落日志）。
     pub url: String,
@@ -101,19 +109,80 @@ pub struct RtspSourceConfig {
     pub user_pw: Option<String>,
 }
 
+fn validate_rtsp_authority(rest: &str) -> Result<(), &'static str> {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_port.is_empty() {
+        return Err("缺少主机");
+    }
+
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+    };
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err("的 IPv6 主机缺少右方括号");
+        };
+        let host = &bracketed[..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("的 IPv6 主机非法");
+        }
+        let suffix = &bracketed[end + 1..];
+        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(&valid_port) {
+            return Err("端口非法");
+        }
+        host
+    } else if host_port.matches(':').count() > 1 {
+        return Err("的 IPv6 主机必须使用方括号");
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if !valid_port(port) {
+            return Err("端口非法");
+        }
+        host
+    } else {
+        host_port
+    };
+
+    if host.is_empty() {
+        return Err("缺少主机");
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '[' | ']' | '@'))
+    {
+        return Err("主机非法");
+    }
+    Ok(())
+}
+
+impl std::fmt::Debug for RtspSourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspSourceConfig")
+            .field("url", &sanitize_rtsp_url(&self.url))
+            .field("transport", &self.transport)
+            .field("payload_mode", &self.payload_mode)
+            .field("media_timeout", &self.media_timeout)
+            .field("user_id", &self.user_id.as_ref().map(|_| "<redacted>"))
+            .field("user_pw", &self.user_pw.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 impl RtspSourceConfig {
     pub fn from_rtsp_url(url: &str) -> Result<Self, crate::ProductionError> {
         let rest = url.strip_prefix("rtsp://").ok_or_else(|| {
             crate::ProductionError::InvalidConfig("非 rtsp:// URL: 协议前缀不匹配".into())
         })?;
-        // 至少要求 host[:port][/path] 形态；host 不能为空
-        let host_part = rest.split(['/', '?']).next().unwrap_or("");
-        if host_part.is_empty() {
-            return Err(crate::ProductionError::InvalidConfig(format!(
-                "RTSP 地址缺少主机: {}",
+        validate_rtsp_authority(rest).map_err(|reason| {
+            crate::ProductionError::InvalidConfig(format!(
+                "RTSP 地址{reason}: {}",
                 sanitize_rtsp_url(url)
-            )));
-        }
+            ))
+        })?;
         Ok(Self {
             url: url.to_string(),
             transport: TransportMode::Auto,
@@ -181,7 +250,8 @@ mod tests {
 
     #[test]
     fn parses_rtsp_url_with_credentials() {
-        let cfg = SourceConfig::from_url("rtsp://admin:secret123@192.0.2.10:554/cam?token=abc").expect("合法 rtsp URL");
+        let cfg = SourceConfig::from_url("rtsp://admin:secret123@192.0.2.10:554/cam?token=abc")
+            .expect("合法 rtsp URL");
         let SourceConfig::Rtsp(r) = cfg else {
             panic!("应为 RTSP 变体");
         };
@@ -198,6 +268,46 @@ mod tests {
     fn rejects_rtsp_without_host() {
         assert!(SourceConfig::from_url("rtsp://").is_err());
         assert!(SourceConfig::from_url("rtsp://?token=1").is_err());
+    }
+
+    #[test]
+    fn rejects_ipv6_rtp_until_supported() {
+        assert!(RtpSourceConfig::from_rtp_url("rtp://[::1]:5004").is_err());
+    }
+
+    #[test]
+    fn rejects_empty_or_invalid_rtsp_host() {
+        for url in [
+            "rtsp://:554/x",
+            "rtsp://user:pw@/x",
+            "rtsp://user:pw@:554/x",
+            "rtsp://host:0/x",
+            "rtsp://host:not-a-port/x",
+            "rtsp://::1/x",
+        ] {
+            assert!(SourceConfig::from_url(url).is_err(), "应拒绝 {url}");
+        }
+        assert!(SourceConfig::from_url("rtsp://[::1]:554/x").is_ok());
+    }
+
+    #[test]
+    fn debug_redacts_rtsp_credentials_and_query() {
+        let mut cfg = RtspSourceConfig::from_rtsp_url(
+            "rtsp://url-user:url-pass@example.com:554/live?token=secret",
+        )
+        .expect("合法 RTSP URL");
+        cfg.user_id = Some("private-user".into());
+        cfg.user_pw = Some("private-pass".into());
+        let debug = format!("{cfg:?}");
+        for secret in [
+            "url-user",
+            "url-pass",
+            "token=secret",
+            "private-user",
+            "private-pass",
+        ] {
+            assert!(!debug.contains(secret), "Debug 泄漏 {secret}: {debug}");
+        }
     }
 
     #[test]

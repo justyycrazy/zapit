@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 门控集成测试逐一运行器：运行 media-core 中标了 #[ignore] 的 GStreamer
-# 集成测试（tests/rtsp.rs、tests/production.rs），逐用例独立进程。
+# 集成测试（tests/rtsp.rs、tests/production.rs 及 pipeline 销毁回归），逐用例独立进程。
 #
 # 为什么逐个用例独立进程：整套房在单进程内运行会挂死或堆损坏
 # （多套 gst-rtsp-server / 生产线程同进程交叉，见 docs/BUILD.md
@@ -30,8 +30,8 @@ if command -v cygpath >/dev/null 2>&1; then
     export PATH="$(cygpath -u "$GSTREAMER_1_0_ROOT_MSVC_X86_64")/bin:$PATH"
   fi
   # 定向插件目录是测试进程的隔离前提；缺失时测试会去扫全量系统插件目录。
-  if [ ! -d target/debug/gstreamer-plugins ]; then
-    echo "未找到 target/debug/gstreamer-plugins：请先执行 cargo build --workspace" >&2
+  if [ ! -d target/debug/gstreamer-plugins ] || [ ! -d target/debug/gstreamer-test-plugins ]; then
+    echo "未找到生产/测试定向插件目录：请先执行 cargo build --workspace" >&2
     exit 1
   fi
 fi
@@ -63,8 +63,12 @@ run_one() {
     log="$LOGDIR/$target.log"
   fi
   echo "=== ${name:-$target}"
-  if cargo test -p media-core --test "$target" $name -- --ignored --test-threads=1 >"$log" 2>&1 \
-     && ! grep -q '^running 0 tests' "$log"; then
+  if [ "$target" = "lib" ]; then
+    cargo test -p media-core --lib "$name" -- --ignored --test-threads=1 >"$log" 2>&1
+  else
+    cargo test -p media-core --test "$target" $name -- --ignored --test-threads=1 >"$log" 2>&1
+  fi
+  if [ $? -eq 0 ] && ! grep -q '^running 0 tests' "$log"; then
     pass=$((pass + 1)); echo "  PASS"
   elif grep -q '^running 0 tests' "$log"; then
     skipped=$((skipped + 1)); echo "  SKIP（该平台上不存在此用例，不计入通过）"
@@ -77,6 +81,7 @@ for t in "${TESTS[@]}"; do
   run_one rtsp "$t"
 done
 run_one production
+run_one lib rtsp_pipeline_releases_after_shutdown
 
 echo "结果: $pass 通过 / $fail 失败 / $skipped 跳过"
 if [ "$fail" -gt 0 ]; then

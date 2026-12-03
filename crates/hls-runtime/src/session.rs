@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::owner_lock;
 
 /// 一个活跃 HLS 会话的路径与 URL 信息（可 Clone，供协调层持有）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HlsSession {
     /// URL 路径令牌（UUIDv4，不可预测）。
     pub token: String,
@@ -24,6 +24,18 @@ pub struct HlsSession {
     pub playlist_path: PathBuf,
     /// 分片文件名模式（hlssink2 location 属性）。
     pub segment_pattern: PathBuf,
+}
+
+impl std::fmt::Debug for HlsSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HlsSession")
+            .field("token", &"<redacted>")
+            .field("playlist_url", &"<redacted>")
+            .field("dir", &"<redacted>")
+            .field("playlist_path", &"<redacted>")
+            .field("segment_pattern", &"<redacted>")
+            .finish()
+    }
 }
 
 impl HlsSession {
@@ -65,10 +77,11 @@ impl HlsSession {
             }
             // 行格式为分片文件名（hlssink2 只写文件名，不含路径）
             let candidate = dir.join(line);
-            if let Ok(meta) = std::fs::metadata(&candidate) {
-                if meta.is_file() && meta.len() > 0 {
-                    return Some(candidate);
-                }
+            if let Ok(meta) = std::fs::metadata(&candidate)
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                return Some(candidate);
             }
         }
         None
@@ -76,10 +89,10 @@ impl HlsSession {
 
     /// 删除会话目录（尽力而为；失败记录日志，不 panic）。
     pub fn remove(&self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!("会话目录清理失败 (dir 已省略): {e}");
-            }
+        if let Err(e) = std::fs::remove_dir_all(&self.dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("会话目录清理失败 (dir 已省略): {e}");
         }
     }
 }
@@ -101,6 +114,13 @@ pub(crate) fn sweep_stale_sessions(root: &Path, min_age: Duration) -> (usize, us
     let now = SystemTime::now();
     let (mut removed, mut failed) = (0, 0);
     for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;

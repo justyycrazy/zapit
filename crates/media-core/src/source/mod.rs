@@ -7,8 +7,8 @@
 //!
 //! 实现：RtpConnector（`rtp.rs`）、RtspConnector（`rtsp.rs`）。
 //!
-//! 线程模型：单一生产线程（连接/探测/推送/总线轮询），pad-added 回调
-//! 仅经 channel 转交线程处理；Stop 经 AtomicBool 生效，管线拆除带超时。
+//! 线程模型：单一生产线程（连接/探测/推送/总线轮询）；pad-added 回调在
+//! 流线程内同步链接并写共享状态；Stop 经 AtomicBool 生效，管线统一拆除。
 
 pub mod rtp;
 pub mod rtsp;
@@ -81,10 +81,31 @@ impl ProductionHandle {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// 生产线程是否已实际退出。
+    pub fn is_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+    }
+
     /// 等待生产线程退出（应在收到 Stopped/Failed 后调用）。
     pub fn join(mut self) {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
+        }
+    }
+
+    /// 有界等待生产线程；超时返回 false 并分离句柄，调用方必须接受分离语义。
+    pub fn join_with_timeout(self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if self.is_finished() {
+            self.join();
+            true
+        } else {
+            false
         }
     }
 }
@@ -114,6 +135,7 @@ pub fn start_production(
                     let _ = evt_tx.send(ProductionEvent::Stopped);
                 }
                 Ok(Err(e)) => {
+                    let e = e.redacted();
                     tracing::error!("生产流程失败: {e}");
                     let _ = evt_tx.send(ProductionEvent::Failed(e));
                 }
@@ -123,10 +145,10 @@ pub fn start_production(
                         .map(|s| s.to_string())
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "未知 panic".into());
-                    tracing::error!("生产流程异常终止: {msg}");
-                    let _ = evt_tx.send(ProductionEvent::Failed(
-                        ProductionError::PipelineRuntime(format!("内部异常: {msg}")),
-                    ));
+                    let error =
+                        ProductionError::PipelineRuntime(format!("内部异常: {msg}")).redacted();
+                    tracing::error!("生产流程异常终止: {error}");
+                    let _ = evt_tx.send(ProductionEvent::Failed(error));
                 }
             }
         })
@@ -170,7 +192,7 @@ fn run_rtp_production(
     let descriptor = SourceDescriptor::h264_mp2_ts();
     let _plan = crate::plan_for(&descriptor)?;
 
-    let pipe = crate::pipeline::NormalizedPipeline::build(
+    let mut pipe = crate::pipeline::NormalizedPipeline::build(
         &hls,
         &descriptor,
         &crate::pipeline::PipelineSource::RtpAppSrc,
@@ -186,40 +208,47 @@ fn run_rtp_production(
 
     // 重放缓存 + 实时接收；每包顺带查询 pad 链接状态与总线（pad 链接
     // 本身在 demux 流线程的 pad-added 回调内同步完成）
-    let stream_result = conn.replay_and_stream(buffered, |pkt| {
-        pipe.push_packet(pkt)?;
-        let complete = pipe.poll_link_state()?;
-        if complete && !descriptor_sent {
-            descriptor_sent = true;
-            // 音频编码以 tsdemux caps 现场确认为准（hint 可能是 MP2，
-            // 实际为 AAC-in-TS 的流经此修正）
-            let mut confirmed = descriptor.clone();
-            if let Some(audio) = pipe.confirmed_ts_audio() {
-                confirmed.audio = audio;
+    let stream_result = conn.replay_and_stream(
+        buffered,
+        |pkt| {
+            pipe.push_packet(pkt)?;
+            let complete = pipe.poll_link_state()?;
+            if complete && !descriptor_sent {
+                descriptor_sent = true;
+                // 音频编码以 tsdemux caps 现场确认为准（hint 可能是 MP2，
+                // 实际为 AAC-in-TS 的流经此修正）
+                let mut confirmed = descriptor.clone();
+                if let Some(audio) = pipe.confirmed_ts_audio() {
+                    confirmed.audio = audio;
+                }
+                let _ = evt_tx.send(ProductionEvent::DescriptorReady(confirmed));
+                playing_deadline = Some(std::time::Instant::now() + PLAYING_WAIT);
             }
-            let _ = evt_tx.send(ProductionEvent::DescriptorReady(confirmed));
-            playing_deadline = Some(std::time::Instant::now() + PLAYING_WAIT);
-        }
-        if !descriptor_sent {
-            let started = pads_started.get_or_insert(std::time::Instant::now());
-            if crate::pipeline::NormalizedPipeline::pads_deadline_reached(*started) {
-                return Err(ProductionError::MissingStreams);
-            }
-        } else if !running_sent {
-            if pipe.is_playing() {
-                running_sent = true;
-                let _ = evt_tx.send(ProductionEvent::Running);
-            } else if let Some(dl) = playing_deadline {
-                if std::time::Instant::now() > dl {
+            if !descriptor_sent {
+                let started = pads_started.get_or_insert(std::time::Instant::now());
+                if crate::pipeline::NormalizedPipeline::pads_deadline_reached(*started) {
+                    return Err(ProductionError::MissingStreams);
+                }
+            } else if !running_sent {
+                if pipe.is_playing() {
+                    running_sent = true;
+                    let _ = evt_tx.send(ProductionEvent::Running);
+                } else if let Some(dl) = playing_deadline
+                    && std::time::Instant::now() > dl
+                {
                     return Err(ProductionError::PipelineRuntime(
                         "pad 链接后等待 PLAYING 超时 (15s)".into(),
                     ));
                 }
             }
-        }
-        pipe.poll_bus()?;
-        Ok(())
-    });
+            pipe.poll_bus()?;
+            Ok(())
+        },
+        || {
+            pipe.poll_bus()?;
+            Ok(())
+        },
+    );
 
     // 无论成功/失败/停止，先拆管线再收敛（避免停止死锁）
     pipe.shutdown();
@@ -243,7 +272,7 @@ fn run_rtsp_production(
     // 形态判定推迟到动态 pad 链接完成（TS 或 ES 由 SDP/负载决定）；
     // 描述符由实际形态派生，plan_for 做最终规格校验。
     let pipeline_descriptor = SourceDescriptor::h264_mp2_ts(); // tsdemux 回调的验证 hint
-    let pipe = crate::pipeline::NormalizedPipeline::build(
+    let mut pipe = crate::pipeline::NormalizedPipeline::build(
         &hls,
         &pipeline_descriptor,
         &crate::pipeline::PipelineSource::Rtsp(rtsp_cfg.clone()),
@@ -271,15 +300,14 @@ fn run_rtsp_production(
                 // TS 的音频编码以 tsdemux caps 现场确认为准
                 let shape = pipe.completed_shape()?;
                 let mut descriptor = shape.descriptor();
-                if shape == crate::pipeline::MediaShape::MpegTsInRtp {
-                    if let Some(audio) = pipe.confirmed_ts_audio() {
-                        descriptor.audio = audio;
-                    }
+                if shape == crate::pipeline::MediaShape::MpegTsInRtp
+                    && let Some(audio) = pipe.confirmed_ts_audio()
+                {
+                    descriptor.audio = audio;
                 }
                 let _plan = crate::plan_for(&descriptor)?;
                 let _ = evt_tx.send(ProductionEvent::DescriptorReady(descriptor.clone()));
-                playing_deadline =
-                    Some(std::time::Instant::now() + PLAYING_WAIT);
+                playing_deadline = Some(std::time::Instant::now() + PLAYING_WAIT);
             }
             if !descriptor_sent {
                 // 无媒体兜底：pad 未出现（first_pad_seen=false）→ PLAY 无 RTP；
@@ -289,26 +317,30 @@ fn run_rtsp_production(
                     return if pipe.first_pad_seen() {
                         Err(ProductionError::MissingStreams)
                     } else {
-                        Err(ProductionError::PlayNoMedia(media_timeout.as_secs().max(15)))
+                        Err(ProductionError::PlayNoMedia(
+                            media_timeout.as_secs().max(15),
+                        ))
                     };
                 }
             } else if !running_sent {
                 if pipe.is_playing() {
                     running_sent = true;
                     let _ = evt_tx.send(ProductionEvent::Running);
-                } else if let Some(dl) = playing_deadline {
-                    if std::time::Instant::now() > dl {
-                        return Err(ProductionError::PipelineRuntime(
-                            "pad 链接后等待 PLAYING 超时 (15s)".into(),
-                        ));
-                    }
+                } else if let Some(dl) = playing_deadline
+                    && std::time::Instant::now() > dl
+                {
+                    return Err(ProductionError::PipelineRuntime(
+                        "pad 链接后等待 PLAYING 超时 (15s)".into(),
+                    ));
                 }
             }
-            // 总线错误 → RTSP 语义分类（按流是否已建立区分超时含义）
-            pipe.poll_bus().map_err(|e| {
-                let text = e.to_string();
-                crate::source::rtsp::classify_rtsp_error(&text, descriptor_sent)
-            })?;
+            if running_sent && pipe.media_idle() > media_timeout {
+                return Err(ProductionError::RtspTimeout(format!(
+                    "超过 {}s 未收到 RTP 媒体数据",
+                    media_timeout.as_secs().max(1)
+                )));
+            }
+            pipe.poll_bus_rtsp(descriptor_sent, media_timeout)?;
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
     })();
@@ -319,3 +351,36 @@ fn run_rtsp_production(
     poll_result.map_err(ProductionError::redacted)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_with_timeout_does_not_wait_for_stuck_thread() {
+        let (_events, receiver) = crossbeam_channel::unbounded();
+        let handle = ProductionHandle {
+            events: receiver,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: Some(
+                std::thread::Builder::new()
+                    .name("join-timeout-test".into())
+                    .spawn(|| std::thread::sleep(std::time::Duration::from_secs(2)))
+                    .expect("创建测试线程"),
+            ),
+        };
+        let started = std::time::Instant::now();
+        assert!(!handle.join_with_timeout(std::time::Duration::from_millis(20)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn join_with_timeout_joins_finished_thread() {
+        let (_events, receiver) = crossbeam_channel::unbounded();
+        let handle = ProductionHandle {
+            events: receiver,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: Some(std::thread::spawn(|| {})),
+        };
+        assert!(handle.join_with_timeout(std::time::Duration::from_secs(1)));
+    }
+}

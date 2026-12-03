@@ -85,7 +85,9 @@ pub enum NormalizationPlan {
     H264CopyAacPassthrough,
 }
 
-pub fn plan_for(descriptor: &SourceDescriptor) -> Result<NormalizationPlan, crate::ProductionError> {
+pub fn plan_for(
+    descriptor: &SourceDescriptor,
+) -> Result<NormalizationPlan, crate::ProductionError> {
     match (descriptor.video, descriptor.audio, descriptor.container) {
         (VideoCodec::H264, AudioCodec::Mp2, "mpeg-ts-in-rtp") => {
             Ok(NormalizationPlan::H264CopyMp2ToAac)

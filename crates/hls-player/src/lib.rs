@@ -7,9 +7,9 @@
 //! - mpv 回调只投递唤醒信号（`set_wakeup_callback` / `set_update_callback`），
 //!   不在回调线程做任何 GL 或 mpv 调用。
 //!
-//! unsafe 使用清单（全 crate 仅以下两处，属必要 FFI/GL 边界）：
+//! unsafe 使用清单（全 crate 仅以下两类边界，均有局部 SAFETY 依据）：
 //! 1. `init_gl` 中对 `RenderContext<'a>` 的生命周期延长（见结构体 SAFETY 注释）；
-//! 2. glow/libmpv2 内部的 FFI 调用（经 `unsafe {}` 块显式标注）。
+//! 2. glow/libmpv2 的 FFI/GL 调用（经 `unsafe {}` 块显式标注）。
 
 pub mod error;
 pub mod gl;
@@ -19,9 +19,9 @@ use gl::{VideoBlit, VideoTarget};
 
 use glow::HasContext;
 use libmpv2::{
+    Format, Mpv,
     events::{Event, PropertyData},
     render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType},
-    Format, Mpv,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -228,16 +228,11 @@ impl MpvPlayer {
         let Some(mpv) = self.mpv.as_deref() else {
             return out;
         };
-        loop {
-            let Some(ev) = mpv.wait_event(0.0) else {
-                break;
-            };
+        while let Some(ev) = mpv.wait_event(0.0) {
             match ev {
                 Ok(Event::FileLoaded) => out.push(PlayerEvent::Started),
                 Ok(Event::EndFile(reason)) => {
-                    if reason as u32
-                        == libmpv2_sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR
-                    {
+                    if reason == libmpv2_sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR {
                         out.push(PlayerEvent::Error(
                             "mpv 播放中断（EndFile reason=error）".into(),
                         ));
@@ -247,14 +242,14 @@ impl MpvPlayer {
                 }
                 Ok(Event::Shutdown) => out.push(PlayerEvent::Ended),
                 Ok(Event::PropertyChange {
-                    name,
+                    name: "hwdec-current",
                     change,
                     ..
-                }) if name == "hwdec-current" => {
-                    if let PropertyData::Str(v) = change {
-                        if v == "no" {
-                            out.push(PlayerEvent::SoftwareDecodeFallback(v.to_string()));
-                        }
+                }) => {
+                    if let PropertyData::Str(v) = change
+                        && v == "no"
+                    {
+                        out.push(PlayerEvent::SoftwareDecodeFallback(v.to_string()));
                     }
                 }
                 Ok(_) => {}
@@ -285,8 +280,7 @@ impl MpvPlayer {
             let prev_scissor = gl.is_enabled(glow::SCISSOR_TEST);
             gl.disable(glow::SCISSOR_TEST);
 
-            let needs_rebuild =
-                self.target.as_ref().is_none_or(|t| t.size != (w, h));
+            let needs_rebuild = self.target.as_ref().is_none_or(|t| t.size != (w, h));
             if needs_rebuild {
                 if let Some(old) = self.target.take() {
                     old.delete(gl);
@@ -312,12 +306,7 @@ impl MpvPlayer {
                 ))
             };
             gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fb_h);
-            gl.viewport(
-                0,
-                0,
-                fb_size[0].max(1.0) as i32,
-                fb_size[1].max(1.0) as i32,
-            );
+            gl.viewport(0, 0, fb_size[0].max(1.0) as i32, fb_size[1].max(1.0) as i32);
             // 懒创建合成 quad（首次渲染时；此时 GL current）。
             if self.blit.is_none() {
                 self.blit = Some(VideoBlit::new(gl)?);

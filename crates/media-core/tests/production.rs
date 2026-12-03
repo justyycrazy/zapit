@@ -91,10 +91,11 @@ fn hls_ready(dir: &std::path::Path) -> bool {
         let line = line.trim();
         if !line.is_empty() && !line.starts_with('#') {
             let seg = dir.join(line);
-            if let Ok(meta) = std::fs::metadata(&seg) {
-                if meta.is_file() && meta.len() > 0 {
-                    return true;
-                }
+            if let Ok(meta) = std::fs::metadata(&seg)
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                return true;
             }
         }
     }
@@ -126,6 +127,7 @@ fn rtp_mpegts_to_hls_full_chain() {
         interface: None,
         payload_mode: PayloadMode::Auto,
         receive_timeout: Duration::from_secs(15),
+        media_timeout: Duration::from_secs(12),
         reuse_addr: false,
     });
     let handle = start_production(
@@ -177,9 +179,9 @@ fn rtp_mpegts_to_hls_full_chain() {
 
     // 断言（失败时输出事件级诊断）
     assert!(failed.is_none(), "生产流程报错: {failed:?}");
-    assert!(descriptor_seen, "未收到 DescriptorReady（90s 超时）");
-    assert!(running_seen, "未收到 Running（90s 超时）");
-    assert!(hls_ready(&dir), "HLS 未就绪（90s 超时）");
+    assert!(descriptor_seen, "未收到 DescriptorReady（40s 超时）");
+    assert!(running_seen, "未收到 Running（40s 超时）");
+    assert!(hls_ready(&dir), "HLS 未就绪（40s 超时）");
 
     // 分片滚动上限：等一个滚动周期后分片数 ≤ max_files + 1（写播列表瞬态）
     std::thread::sleep(Duration::from_secs(6));

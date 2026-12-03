@@ -21,7 +21,7 @@ HLS，libmpv 只接收 HLS URL，经 OpenGL Render API 合成到 egui（eframe�
 ```bash
 cargo build --workspace      # 产物 target/debug/zapit.exe
 cargo test --workspace       # 单元测试 + 默认运行的集成测试（需 GStreamer bin 在 PATH）
-scripts/run_gated_tests.sh   # 逐用例独立进程运行标了 #[ignore] 的 GStreamer 集成测试
+bash scripts/run_gated_tests.sh   # 逐用例独立进程运行标了 #[ignore] 的 GStreamer 集成测试
 ```
 
 构建产物、运行方式、测试说明与已知问题见 [docs/BUILD.md](docs/BUILD.md)。

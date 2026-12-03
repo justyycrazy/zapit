@@ -5,18 +5,34 @@
 
 ## 0. 打包形态
 
-干净机器只需要（不需要 Rust 工具链、pkg-config、开发头文件）：
+干净机器需要 staging、VC++ x64 Redistributable 和 Vulkan Loader，不需要 Rust
+工具链、pkg-config 或开发头文件：
+
+先在开发机执行 `scripts/package_windows.ps1`（默认自行完成带路径重映射的
+release 构建），再把 `target/dist/windows-release/` 整个 staging 目录复制到
+干净机器：
 
 ```
 zapit.exe
 libmpv-2.dll            # 取自 mpv-dev-lgpl
-gstreamer-plugins\      # build.rs 复制的插件目录（随 target 目录分发）
-（GStreamer bin DLL，与 exe 同目录或系统 PATH）*
+gstreamer-plugins\      # 仅 16 个生产插件，不含测试插件目录
+（GStreamer bin DLL，按运行时清单复制到 exe 同目录）
+licenses\
 ```
 
-\* 视打包方式：若把 GStreamer 完整安装到目标机默认路径，DLL 经系统 PATH
-   解析；若做便携包，把 GStreamer bin DLL 一并复制到 exe 目录（build.rs
-   在开发机构建时已复制到 target 目录）。
+不得直接把整个 `target/release` 或旧 `target/dist/windows-debug` 当成分发包；
+仅使用本次 `target/dist/windows-release`。staging 中不得出现
+`gstx264.dll`、`gstopenh264.dll`、`gstvideotestsrc.dll`、
+`gstaudiotestsrc.dll`、`gstvideoconvertscale.dll` 或 x264 测试专用运行库。
+
+前置条件及验证矩阵：
+- 安装 Microsoft Visual C++ 2015–2022 Redistributable x64 与 Vulkan Loader；
+  获取地址见 THIRD-PARTY-LICENSES.md；
+- 分别在未安装这两项的基线虚拟机验证加载行为，再安装后验证冷启动和播放；
+- 不得因开发机 PATH 中存在 GStreamer、VC++ 或 Vulkan 而把“未报缺 DLL”误判为
+  分发完整。staging 冒烟使用 `ZAPIT_SOAK_ISOLATE_STAGING=1 bash scripts/soak.sh 90`，
+  默认测试 `target/dist/windows-release/zapit.exe`；`summary.txt` 与 `watcher.log`
+  必须记录该路径，另可用 `ZAPIT_ZAPIT_EXE` 显式覆盖。
 
 ## 1. 冷启动
 
@@ -62,13 +78,17 @@ gstreamer-plugins\      # build.rs 复制的插件目录（随 target 目录分�
 ## 6. 安全与日志
 
 - [ ] RTSP token 型 URL 的展示为脱敏文本（UI 状态栏/错误信息不含完整 token）
-- [ ] stdout 重定向采集的应用日志（tracing + libmpv）与 panic 日志
-      （`%LOCALAPPDATA%\Zapit\logs\zapit-panic.log`，仅 panic 时产生）不出现完整凭据/token
+- [ ] tracing 滚动日志（`%LOCALAPPDATA%\Zapit\logs\zapit.log.<日期>`）、
+      stdout 重定向采集的 libmpv 日志与 panic 日志均不出现完整凭据/token
 - [ ] 防火墙首次弹窗：仅允许本机回环监听即可运行（127.0.0.1 随机端口）
 
 ## 7. 许可证核对（若对外分发）
 
 - [ ] 附 MIT 许可证文本（自有代码）
-- [ ] 附 LGPL-2.1 文本 + GStreamer/libmpv/FFmpeg 源码获取地址
+- [ ] `licenses/` 至少包含 LGPL-2.0-or-later、LGPL-2.1、Apache-2.0、zlib、libffi、
+      bzip2、PCRE2、ORC、RUST-THIRD-PARTY-LICENSES.json 及
+      THIRD-PARTY-LICENSES.md，组件与文本逐项对应
+- [ ] 附 LGPL-2.1 文本 + GStreamer/libmpv/FFmpeg 及其他组件源码获取地址
       （见 THIRD-PARTY-LICENSES.md）
+- [ ] 全部 PE 的构建机路径扫描为 0（打包脚本已执行，必要时人工复核）
 - [ ] `libmpv-2.dll` 为官方 lgpl 构建（核对文件属性/来源）

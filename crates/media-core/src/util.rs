@@ -11,28 +11,19 @@ pub fn sanitize_rtsp_url(url: &str) -> String {
     let Some(rest) = url.strip_prefix("rtsp://") else {
         return "<非RTSP URL>".to_string();
     };
-    // 拆 host 段与 path 段
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (rest, None),
-    };
-    // 去除 userinfo（最后一个 '@' 之前的部分）
-    let host = match authority.rsplit_once('@') {
-        Some((_userinfo, h)) => h,
-        None => authority,
-    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if host.is_empty() {
         return "<RTSP 地址无效>".to_string();
     }
-    // 去除查询参数
-    let path = path.map(|p| match p.split_once('?') {
-        Some((clean, _query)) => clean,
-        None => p,
-    });
+    let path = suffix
+        .strip_prefix('/')
+        .map(|path| path.split(['?', '#']).next().unwrap_or(""));
     match path {
         Some(p) if !p.is_empty() => format!("rtsp://{host}/{p}"),
-        Some(_) => format!("rtsp://{host}"),
-        None => format!("rtsp://{host}"),
+        _ => format!("rtsp://{host}"),
     }
 }
 
@@ -52,6 +43,60 @@ pub fn redact_rtsp_urls(text: &str) -> String {
         rest = &after[end..];
     }
     out.push_str(rest);
+    out
+}
+
+/// 脱敏诊断文本中的 RTSP URL、文件 URL 与常见本机绝对路径。
+pub fn redact_diagnostic_text(text: &str) -> String {
+    let text = redact_rtsp_urls(text);
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        let bytes = rest.as_bytes();
+        let at_path_boundary = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '/' | '\\'));
+        let windows_drive = at_path_boundary
+            && bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        let windows_unc = at_path_boundary && rest.starts_with(r"\\");
+        let unix_absolute = at_path_boundary
+            && [
+                "/home/", "/root/", "/tmp/", "/var/", "/srv/", "/mnt/", "/media/", "/data/",
+                "/opt/", "/usr/",
+            ]
+            .iter()
+            .any(|prefix| rest.starts_with(prefix));
+        let file_url = at_path_boundary && rest.starts_with("file://");
+        if windows_drive || windows_unc || unix_absolute || file_url {
+            let quote = text[..index]
+                .chars()
+                .next_back()
+                .and_then(|c| matches!(c, '\'' | '"').then_some(c));
+            let end = if let Some(quote) = quote {
+                rest.char_indices()
+                    .find_map(|(i, c)| (c == quote).then_some(i))
+                    .unwrap_or(rest.len())
+            } else {
+                rest.char_indices()
+                    .find_map(|(i, c)| {
+                        (c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';'))
+                            .then_some(i)
+                    })
+                    .unwrap_or(rest.len())
+            };
+            out.push_str("<path>");
+            index += end;
+            continue;
+        }
+        let ch = rest.chars().next().expect("非空字符串");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
     out
 }
 
@@ -77,7 +122,10 @@ mod tests {
 
     #[test]
     fn handles_no_path_and_empty_host() {
-        assert_eq!(sanitize_rtsp_url("rtsp://1.2.3.4:554"), "rtsp://1.2.3.4:554");
+        assert_eq!(
+            sanitize_rtsp_url("rtsp://1.2.3.4:554"),
+            "rtsp://1.2.3.4:554"
+        );
         assert_eq!(sanitize_rtsp_url("rtsp://"), "<RTSP 地址无效>");
         assert_eq!(sanitize_rtsp_url("rtsp://user:pw@"), "<RTSP 地址无效>");
     }
@@ -105,6 +153,64 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_query_without_path() {
+        assert_eq!(
+            sanitize_rtsp_url("rtsp://user:pw@example.com?token=secret"),
+            "rtsp://example.com"
+        );
+    }
+
+    #[test]
+    fn redacts_absolute_paths_and_urls() {
+        let raw = r"Failed to delete 'C:\Users\name\AppData\Local\Temp\zapit-hls\0123456789abcdef0123456789abcdef\seg00000.ts'; rtsp://u:p@cam/x?token=secret";
+        let out = redact_diagnostic_text(raw);
+        assert!(!out.contains("name"));
+        assert!(!out.contains("0123456789abcdef"));
+        assert!(!out.contains("u:p"));
+        assert!(!out.contains("token=secret"));
+        assert!(out.contains("<path>"));
+    }
+
+    #[test]
+    fn redacts_file_urls_and_quoted_paths_with_spaces() {
+        let raw = concat!(
+            "open 'file:///C:/Users/test user/session token/file.ts' and ",
+            "\"C:/Users/another user/private file.ts\" and '/tmp/other user/file.ts'"
+        );
+        let out = redact_diagnostic_text(raw);
+        for secret in [
+            "test user",
+            "session token",
+            "another user",
+            "other user",
+            "file:///",
+        ] {
+            assert!(!out.contains(secret), "脱敏残留 {secret}: {out}");
+        }
+        assert_eq!(redact_diagnostic_text(&out), out);
+    }
+
+    #[test]
+    fn redacts_unix_container_paths() {
+        for path in [
+            "/root/session/file.ts",
+            "/srv/zapit/session/file.ts",
+            "/mnt/data/session/file.ts",
+            "/data/session/file.ts",
+            "/opt/zapit/session/file.ts",
+            "/usr/local/session/file.ts",
+        ] {
+            let out = redact_diagnostic_text(path);
+            assert_eq!(out, "<path>", "未脱敏: {path}");
+        }
+    }
+}
+
 /// rtsp:// URL 的组成部分（用于 rtspsrc SETUP URL 重写兼容）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RtspUrlParts {
@@ -123,11 +229,13 @@ pub fn split_rtsp_url_parts(url: &str) -> Option<RtspUrlParts> {
     // 去掉 userinfo 后再拆 path
     let after_host = match rest.split_once('/') {
         Some((_authority, p)) => p,
-        None => return Some(RtspUrlParts {
-            abspath: "/".into(),
-            dir: "/".into(),
-            query: String::new(),
-        }),
+        None => {
+            return Some(RtspUrlParts {
+                abspath: "/".into(),
+                dir: "/".into(),
+                query: String::new(),
+            });
+        }
     };
     let (path, query) = match after_host.split_once('?') {
         Some((p, q)) => (p, q.to_string()),
@@ -138,7 +246,11 @@ pub fn split_rtsp_url_parts(url: &str) -> Option<RtspUrlParts> {
         Some((d, _)) if !d.is_empty() => format!("{d}/"),
         _ => "/".to_string(),
     };
-    Some(RtspUrlParts { abspath, dir, query })
+    Some(RtspUrlParts {
+        abspath,
+        dir,
+        query,
+    })
 }
 
 #[cfg(test)]

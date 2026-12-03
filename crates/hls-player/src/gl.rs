@@ -32,14 +32,34 @@ impl VideoTarget {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
 
-            let fbo = gl
-                .create_framebuffer()
-                .map_err(|e| PlayerError::GlInit(format!("创建 FBO 失败: {e}")))?;
+            let fbo = match gl.create_framebuffer() {
+                Ok(fbo) => fbo,
+                Err(error) => {
+                    gl.delete_texture(texture);
+                    return Err(PlayerError::GlInit(format!("创建 FBO 失败: {error}")));
+                }
+            };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -52,9 +72,15 @@ impl VideoTarget {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
             if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(texture);
                 return Err(PlayerError::GlInit(format!("FBO 不完整: {status:#x}")));
             }
-            Ok(Self { fbo, texture, size: (w, h) })
+            Ok(Self {
+                fbo,
+                texture,
+                size: (w, h),
+            })
         }
     }
 
@@ -116,8 +142,21 @@ impl VideoBlit {
             let program = gl
                 .create_program()
                 .map_err(|e| PlayerError::GlInit(format!("创建 program 失败: {e}")))?;
-            let vshader = Self::compile(gl, glow::VERTEX_SHADER, VERT_SRC)?;
-            let fshader = Self::compile(gl, glow::FRAGMENT_SHADER, FRAG_SRC)?;
+            let vshader = match Self::compile(gl, glow::VERTEX_SHADER, VERT_SRC) {
+                Ok(shader) => shader,
+                Err(error) => {
+                    gl.delete_program(program);
+                    return Err(error);
+                }
+            };
+            let fshader = match Self::compile(gl, glow::FRAGMENT_SHADER, FRAG_SRC) {
+                Ok(shader) => shader,
+                Err(error) => {
+                    gl.delete_shader(vshader);
+                    gl.delete_program(program);
+                    return Err(error);
+                }
+            };
             gl.attach_shader(program, vshader);
             gl.attach_shader(program, fshader);
             gl.bind_attrib_location(program, 0, "a_pos");
@@ -130,22 +169,33 @@ impl VideoBlit {
                 gl.delete_program(program);
                 return Err(PlayerError::GlInit(format!("链接 program 失败: {log}")));
             }
-            let u_offset = gl
-                .get_uniform_location(program, "u_offset")
-                .ok_or_else(|| PlayerError::GlInit("找不到 uniform u_offset".into()))?;
-            let u_scale = gl
-                .get_uniform_location(program, "u_scale")
-                .ok_or_else(|| PlayerError::GlInit("找不到 uniform u_scale".into()))?;
-            let u_tex = gl
-                .get_uniform_location(program, "u_tex")
-                .ok_or_else(|| PlayerError::GlInit("找不到 uniform u_tex".into()))?;
+            let (u_offset, u_scale, u_tex) = match (
+                gl.get_uniform_location(program, "u_offset"),
+                gl.get_uniform_location(program, "u_scale"),
+                gl.get_uniform_location(program, "u_tex"),
+            ) {
+                (Some(offset), Some(scale), Some(tex)) => (offset, scale, tex),
+                _ => {
+                    gl.delete_program(program);
+                    return Err(PlayerError::GlInit("找不到必要的 shader uniform".into()));
+                }
+            };
 
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| PlayerError::GlInit(format!("创建 VAO 失败: {e}")))?;
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| PlayerError::GlInit(format!("创建 VBO 失败: {e}")))?;
+            let vao = match gl.create_vertex_array() {
+                Ok(vao) => vao,
+                Err(error) => {
+                    gl.delete_program(program);
+                    return Err(PlayerError::GlInit(format!("创建 VAO 失败: {error}")));
+                }
+            };
+            let vbo = match gl.create_buffer() {
+                Ok(vbo) => vbo,
+                Err(error) => {
+                    gl.delete_vertex_array(vao);
+                    gl.delete_program(program);
+                    return Err(PlayerError::GlInit(format!("创建 VBO 失败: {error}")));
+                }
+            };
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             // [f32] 为 POD、对齐 4，按字节视图上传是标准做法（只读、长度一致）；
@@ -162,15 +212,18 @@ impl VideoBlit {
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
 
-            Ok(Self { program, vao, vbo, u_offset, u_scale, u_tex })
+            Ok(Self {
+                program,
+                vao,
+                vbo,
+                u_offset,
+                u_scale,
+                u_tex,
+            })
         }
     }
 
-    fn compile(
-        gl: &glow::Context,
-        kind: u32,
-        src: &str,
-    ) -> Result<glow::Shader, PlayerError> {
+    fn compile(gl: &glow::Context, kind: u32, src: &str) -> Result<glow::Shader, PlayerError> {
         unsafe {
             let shader = gl
                 .create_shader(kind)

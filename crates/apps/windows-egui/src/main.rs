@@ -19,40 +19,50 @@ fn panic_timestamp() -> String {
     format!("epoch={secs}.{:03}", now.subsec_millis())
 }
 
-/// panic 日志的落点：用户数据目录 `%LOCALAPPDATA%\Zapit\logs\`（exe 目录
-/// 可能不可写，如装在 Program Files 下）；目录建不出来时回落到 exe 旁。
-fn panic_log_path() -> Option<std::path::PathBuf> {
+fn log_dir() -> Option<std::path::PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let dir = std::path::PathBuf::from(local).join("Zapit").join("logs");
         if std::fs::create_dir_all(&dir).is_ok() {
-            return Some(dir.join("zapit-panic.log"));
+            return Some(dir);
         }
     }
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("zapit-panic.log"))
+    let dir = exe.parent()?.join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn panic_log_path() -> Option<std::path::PathBuf> {
+    Some(log_dir()?.join("zapit-panic.log"))
 }
 
 fn main() -> eframe::Result<()> {
     // 开发运行时：build.rs 已把 GStreamer 插件复制到 exe 旁 gstreamer-plugins/。
     // 双击启动时无系统 PATH，需在 GStreamer 初始化前设置插件搜索路径。
     // SAFETY：进程启动早期、未创建任何线程前调用；单次设置不覆盖已有值时安全。
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let plugins = dir.join("gstreamer-plugins");
-            if plugins.is_dir() && std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
-                unsafe {
-                    std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &plugins);
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let plugins = dir.join("gstreamer-plugins");
+        if plugins.is_dir() && std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
+            unsafe {
+                std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &plugins);
             }
         }
     }
 
+    let log_dir = log_dir().unwrap_or_else(|| std::env::temp_dir().join("Zapit-logs"));
+    let file_appender = tracing_appender::rolling::daily(log_dir, "zapit.log");
+    let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
+    let _log_guard = log_guard;
+    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zapit=debug")),
         )
         .with_target(true)
+        .with_writer(std::io::stdout.and(file_writer))
         .init();
 
     // panic 兜底落盘：偶发的进程无声退出（无 tracing 日志）需要现场证据。

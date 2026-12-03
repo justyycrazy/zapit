@@ -276,17 +276,26 @@ fn paint_viewfinder(painter: &egui::Painter, rect: egui::Rect) {
     }
 }
 
-pub fn paint_overlay(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    channel_number: Option<u32>,
-    channel_name: &str,
-    protocol: &str,
-    source_index: usize,
-    media: Option<MediaInfo>,
-    phase: Phase,
-    has_error: bool,
-) {
+pub struct OverlayContent<'a> {
+    pub channel_number: Option<u32>,
+    pub channel_name: &'a str,
+    pub protocol: &'a str,
+    pub source_index: usize,
+    pub media: Option<MediaInfo>,
+    pub phase: Phase,
+    pub has_error: bool,
+}
+
+pub fn paint_overlay(ui: &mut egui::Ui, rect: egui::Rect, content: OverlayContent<'_>) {
+    let OverlayContent {
+        channel_number,
+        channel_name,
+        protocol,
+        source_index,
+        media,
+        phase,
+        has_error,
+    } = content;
     let painter = ui.painter();
     paint_scrim(painter, rect);
     let top_left = rect.min + egui::vec2(32.0, 28.0);

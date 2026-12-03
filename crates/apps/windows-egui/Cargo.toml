@@ -33,6 +33,7 @@ hls-player = { path = "../../hls-player" }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-appender.workspace = true
 media-core = { path = "../../media-core" }
 hls-runtime = { path = "../../hls-runtime" }
 

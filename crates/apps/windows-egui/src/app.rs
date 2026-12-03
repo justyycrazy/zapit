@@ -38,6 +38,30 @@ fn window_is_undersized(inner: egui::Rect) -> bool {
 /// 退化尺寸（64×64 @ 原点），下次启动视频矩形为空，渲染上下文建不出来，
 /// 播放永远停在等待。因此打开时与尺寸变化时各检查一次，不足则抬到下限。
 #[derive(Default)]
+struct RenderBackoff {
+    retry_after: Option<Instant>,
+    error_active: bool,
+}
+
+impl RenderBackoff {
+    fn permits_retry(&self) -> bool {
+        self.retry_after.is_none_or(|until| Instant::now() >= until)
+    }
+
+    fn mark_failure(&mut self) -> bool {
+        let first = !self.error_active;
+        self.error_active = true;
+        self.retry_after = Some(Instant::now() + Duration::from_secs(5));
+        first
+    }
+
+    fn mark_success(&mut self) {
+        self.retry_after = None;
+        self.error_active = false;
+    }
+}
+
+#[derive(Default)]
 struct WindowSizeGuard {
     /// 上一帧的窗口客户区；None 表示尚未上报。
     last_inner: Option<egui::Rect>,
@@ -173,6 +197,8 @@ pub struct ZapitApp {
     coordinator: Coordinator,
     pending_autostart: Option<SourceSpec>,
     last_media_diag: Instant,
+    media_overlay: hls_player::MediaInfo,
+    render_backoff: Arc<std::sync::Mutex<RenderBackoff>>,
     catalog: ChannelCatalog,
     sidebar_visible: bool,
     expanded_groups: Vec<bool>,
@@ -258,6 +284,8 @@ impl ZapitApp {
             coordinator: Coordinator::new(),
             pending_autostart,
             last_media_diag: Instant::now() - Duration::from_secs(5),
+            media_overlay: hls_player::MediaInfo::default(),
+            render_backoff: Arc::new(std::sync::Mutex::new(RenderBackoff::default())),
             catalog: restored.catalog,
             sidebar_visible: restored.sidebar_visible,
             expanded_groups: restored.expanded_groups,
@@ -289,14 +317,20 @@ impl ZapitApp {
     }
 
     fn launch(&mut self, spec: SourceSpec, ctx: &egui::Context) -> bool {
+        self.media_overlay = hls_player::MediaInfo::default();
+        self.last_media_diag = Instant::now() - Duration::from_secs(5);
+        self.render_backoff
+            .lock()
+            .expect("渲染退避锁")
+            .mark_success();
         if let Err(e) = self.ensure_player(ctx) {
             self.coordinator.error = Some(format!("播放器初始化失败: {e}"));
             return false;
         }
-        if let Some(p) = &mut self.player {
-            if let Err(e) = p.submit(PlayerCommand::HwDec(!self.force_sw_dec)) {
-                tracing::warn!("同步解码开关失败: {e}");
-            }
+        if let Some(p) = &mut self.player
+            && let Err(e) = p.submit(PlayerCommand::HwDec(!self.force_sw_dec))
+        {
+            tracing::warn!("同步解码开关失败: {e}");
         }
         if let Err(e) = self.coordinator.request_play(spec, &mut self.player) {
             self.coordinator.error = Some(format!("启动失败: {e}"));
@@ -324,10 +358,10 @@ impl ZapitApp {
     }
 
     fn apply_decoder_preference(&mut self) {
-        if let Some(p) = &mut self.player {
-            if let Err(e) = p.submit(PlayerCommand::HwDec(!self.force_sw_dec)) {
-                tracing::warn!("切换解码模式失败: {e}");
-            }
+        if let Some(p) = &mut self.player
+            && let Err(e) = p.submit(PlayerCommand::HwDec(!self.force_sw_dec))
+        {
+            tracing::warn!("切换解码模式失败: {e}");
         }
     }
 
@@ -711,23 +745,32 @@ impl ZapitApp {
 
         let active = matches!(self.coordinator.phase, Phase::Loading | Phase::Playing);
         if let (Some(cell), Some(waker)) = (self.player_cell, self.waker.clone()) {
+            let render_backoff = Arc::clone(&self.render_backoff);
             let cb = egui_glow::CallbackFn::new(move |info, painter| {
                 let cell = cell;
                 // SAFETY：见 UiThreadCell 文档（eframe glow 回调在 UI 线程执行）
                 let player = unsafe { &mut *(cell.0) };
                 let gl: &glow::Context = painter.gl();
+                let can_retry = render_backoff.lock().expect("渲染退避锁").permits_retry();
                 // 所有阶段都挂载回调：保证渲染上下文先于 loadfile（vo=libmpv 约束）
-                if !player.has_render_ctx() {
+                if !player.has_render_ctx() && can_retry {
                     let glp = gl as *const glow::Context as *mut c_void;
-                    if let Err(e) = player.init_gl(wgl_get_proc, glp, waker.clone()) {
-                        tracing::error!("mpv 渲染上下文创建失败: {e}");
-                        return;
+                    match player.init_gl(wgl_get_proc, glp, waker.clone()) {
+                        Ok(()) => render_backoff.lock().expect("渲染退避锁").mark_success(),
+                        Err(error) => {
+                            let first = render_backoff.lock().expect("渲染退避锁").mark_failure();
+                            if first {
+                                tracing::error!("mpv 渲染上下文创建失败: {error}");
+                            }
+                            return;
+                        }
                     }
                 }
-                if active {
+                let can_draw = render_backoff.lock().expect("渲染退避锁").permits_retry();
+                if active && can_draw {
                     let vp = info.viewport_in_pixels();
                     let screen = info.screen_size_px;
-                    if let Err(e) = player.draw_video(
+                    match player.draw_video(
                         gl,
                         [
                             vp.left_px as f32,
@@ -737,7 +780,13 @@ impl ZapitApp {
                         ],
                         [screen[0] as f32, screen[1] as f32],
                     ) {
-                        tracing::error!("视频渲染失败: {e}");
+                        Ok(()) => render_backoff.lock().expect("渲染退避锁").mark_success(),
+                        Err(error) => {
+                            let first = render_backoff.lock().expect("渲染退避锁").mark_failure();
+                            if first {
+                                tracing::error!("视频渲染失败: {error}");
+                            }
+                        }
                     }
                 }
             });
@@ -765,21 +814,20 @@ impl ZapitApp {
                 Some(SourceSpec::DevHls { .. }) => "HLS",
                 None => "--",
             };
-            let media = if self.coordinator.phase == Phase::Playing {
-                self.player.as_ref().map(|player| player.media_info())
-            } else {
-                None
-            };
+            let media =
+                (self.coordinator.phase == Phase::Playing).then(|| self.media_overlay.clone());
             sonar::paint_overlay(
                 root,
                 rect,
-                channel_number,
-                &channel_name,
-                protocol,
-                source_index,
-                media,
-                self.coordinator.phase,
-                self.coordinator.error.is_some(),
+                sonar::OverlayContent {
+                    channel_number,
+                    channel_name: &channel_name,
+                    protocol,
+                    source_index,
+                    media,
+                    phase: self.coordinator.phase,
+                    has_error: self.coordinator.error.is_some(),
+                },
             );
         }
 
@@ -946,6 +994,15 @@ impl ZapitApp {
                                             .desired_width(320.0),
                                     );
                                     ui.end_row();
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "RTSP URL 与凭据会明文保存在本机频道配置中，不会上传。",
+                                        )
+                                        .small()
+                                        .color(theme::MUTED),
+                                    );
+                                    ui.end_row();
                                 }
                                 if self.source_kind == SourceKind::DevHls {
                                     ui.label("");
@@ -1014,6 +1071,14 @@ impl ZapitApp {
                             .color(theme::ACCENT),
                     );
                 }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "RTSP URL 与可选凭据将明文保存在本机频道配置中，请按敏感信息保护导入文件。",
+                    )
+                    .small()
+                    .color(theme::MUTED),
+                );
                 ui.add_space(18.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -1078,6 +1143,7 @@ impl eframe::App for ZapitApp {
                 self.last_media_diag = now;
                 if let Some(p) = &self.player {
                     let info = p.media_info();
+                    self.media_overlay = info.clone();
                     tracing::info!(
                         "媒体诊断: codec={:?}, 分辨率={:?}x{:?}, fps={:?}, 码率={:?}, hwdec={:?}",
                         info.video_codec,
@@ -1313,7 +1379,10 @@ mod tests {
     #[test]
     fn undersized_window_is_detected_with_rounding_margin() {
         assert!(!window_is_undersized(rect(720.0, 480.0)));
-        assert!(!window_is_undersized(rect(719.8, 480.0)), "DPI 取整余量内不算");
+        assert!(
+            !window_is_undersized(rect(719.8, 480.0)),
+            "DPI 取整余量内不算"
+        );
         assert!(window_is_undersized(rect(64.0, 64.0)));
         assert!(window_is_undersized(rect(1280.0, 300.0)));
     }

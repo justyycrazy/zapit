@@ -14,7 +14,7 @@ pub mod session;
 
 pub use error::HlsError;
 pub use server::HlsRuntime;
-pub use session::{first_complete_segment_in, HlsSession};
+pub use session::{HlsSession, first_complete_segment_in};
 
 use std::path::PathBuf;
 

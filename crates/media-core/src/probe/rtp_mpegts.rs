@@ -55,8 +55,8 @@ pub fn parse_rtp_header(packet: &[u8]) -> Option<RtpHeader> {
         if packet.len() < payload_offset + 4 {
             return None;
         }
-        let ext_words = u16::from_be_bytes([packet[payload_offset + 2], packet[payload_offset + 3]])
-            as usize;
+        let ext_words =
+            u16::from_be_bytes([packet[payload_offset + 2], packet[payload_offset + 3]]) as usize;
         payload_offset += 4 + 4 * ext_words;
     }
     if payload_offset > packet.len() {
@@ -131,6 +131,12 @@ impl RtpMpegTsProber {
             }
         }
         false
+    }
+}
+
+impl Default for RtpMpegTsProber {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

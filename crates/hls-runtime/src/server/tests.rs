@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::session::{check_ready_for_test, sweep_stale_sessions};
-use crate::{default_session_root, first_complete_segment_in, HlsRuntime};
+use crate::{HlsRuntime, default_session_root, first_complete_segment_in};
 
 /// 简易 HTTP GET 客户端（仅测试用）：返回 (status, content_type, body)。
 fn http_get(url: &str) -> (u16, String, Vec<u8>) {
@@ -103,7 +103,9 @@ fn rejects_unknown_token_traversal_and_missing_files() {
     std::fs::write(s.dir.join("a.ts"), b"x").expect("写文件");
 
     // 未知令牌
-    let evil = s.playlist_url.replace(&s.token, "00000000000000000000000000000000");
+    let evil = s
+        .playlist_url
+        .replace(&s.token, "00000000000000000000000000000000");
     assert_eq!(http_get(&evil).0, 404);
     // 穿越尝试（编码后的 .. 会被 http.server 拒绝；这里验证明文 ..）
     let traversal = format!("http://{}/{}/..%2f..%2fsecret.ts", rt.addr(), s.token);
@@ -115,7 +117,36 @@ fn rejects_unknown_token_traversal_and_missing_files() {
     let bare = format!("http://{}/index.m3u8", rt.addr());
     assert_eq!(http_get(&bare).0, 404);
 
+    for filename in [
+        "C:outside.ts",
+        "a.ts:$DATA",
+        "subdir/a.ts",
+        "a.txt",
+        "a.ts/",
+        "..%2foutside.ts",
+    ] {
+        let url = s.playlist_url.replace("index.m3u8", filename);
+        assert_eq!(http_get(&url).0, 404, "应拒绝文件名 {filename}");
+    }
+
     rt.close_session(&s);
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_that_leaves_session() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    let root = default_session_root();
+    let session = rt.open_session(&root).expect("会话");
+    let outside = root.join(format!("outside-{}.ts", uuid::Uuid::new_v4()));
+    std::fs::write(&outside, b"secret").expect("写会话外文件");
+    std::os::unix::fs::symlink(&outside, session.dir.join("linked.ts")).expect("创建链接");
+
+    let url = session.playlist_url.replace("index.m3u8", "linked.ts");
+    assert_eq!(http_get(&url).0, 404);
+
+    rt.close_session(&session);
+    let _ = std::fs::remove_file(outside);
 }
 
 #[test]
@@ -171,7 +202,10 @@ fn sweep_spares_fresh_unlocked_dir_within_grace() {
 
     assert_eq!(sweep_stale_sessions(&root, Duration::from_secs(60)), (0, 0));
     assert!(fresh.exists());
-    assert_eq!(sweep_stale_sessions(&root.join("missing"), Duration::ZERO), (0, 0));
+    assert_eq!(
+        sweep_stale_sessions(&root.join("missing"), Duration::ZERO),
+        (0, 0)
+    );
 
     std::fs::remove_dir_all(&root).expect("清测试根目录");
 }
@@ -187,8 +221,9 @@ fn sweep_removes_stale_dirs_but_spares_held_sessions() {
     let orphan = root.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     std::fs::create_dir_all(&orphan).expect("建目录");
     std::fs::write(orphan.join(".owner"), b"").expect("写锁文件");
-    // 根目录下的普通文件不属于会话
+    // 根目录下的普通文件与非会话目录不属于清理对象
     std::fs::write(root.join("stray.txt"), b"x").expect("写杂项文件");
+    std::fs::create_dir_all(root.join("unrelated-directory")).expect("写普通目录");
     // 活跃会话：归属锁由运行时持有
     let rt = HlsRuntime::new(root.clone()).expect("启动运行时");
     let live = rt.open_session(&root).expect("会话");
@@ -197,6 +232,7 @@ fn sweep_removes_stale_dirs_but_spares_held_sessions() {
     assert!(!legacy.exists() && !orphan.exists());
     assert!(live.dir.exists(), "锁仍被持有的会话目录不能动");
     assert!(root.join("stray.txt").exists(), "非目录项不动");
+    assert!(root.join("unrelated-directory").exists(), "非会话目录不动");
 
     // 锁随会话关闭释放，目录照常清理干净（锁文件不卡删除）
     rt.close_session(&live);

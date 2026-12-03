@@ -23,7 +23,7 @@ fn ts_packets(n: usize) -> Vec<u8> {
         buf.push(0x47);
         // TEI=0；其余字节随意但避免再出现 0x47 开头误判无妨
         buf.push((i % 0x1F) as u8);
-        buf.extend(std::iter::repeat(0x10u8).take(186));
+        buf.extend(std::iter::repeat_n(0x10u8, 186));
     }
     buf
 }
@@ -76,7 +76,10 @@ fn confirms_ts_structure_across_packets() {
     let r2 = prober.observe(&rtp_packet(33, 2, &ts[376..]));
     assert_eq!(r2, ProbeOutcome::Confirmed);
     // 已决后继续喂包保持 Confirmed
-    assert_eq!(prober.observe(&rtp_packet(33, 3, &ts)), ProbeOutcome::Confirmed);
+    assert_eq!(
+        prober.observe(&rtp_packet(33, 3, &ts)),
+        ProbeOutcome::Confirmed
+    );
 }
 
 #[test]
@@ -84,7 +87,7 @@ fn does_not_confirm_on_single_sync_byte() {
     // 单个 0x47 后跟非 TS 结构 → 观察若干包仍 Undecided（不凭一个 0x47 认定）
     let mut prober = RtpMpegTsProber::new();
     let mut fake = vec![0x47u8];
-    fake.extend(std::iter::repeat(0xABu8).take(187));
+    fake.extend(std::iter::repeat_n(0xABu8, 187));
     for seq in 1..=100u16 {
         let r = prober.observe(&rtp_packet(33, seq, &fake));
         if r == ProbeOutcome::Rejected(crate::ProductionError::TsStructureInvalid(256)) {

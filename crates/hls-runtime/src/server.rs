@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,12 +16,13 @@ use tiny_http::{Header, Response, Server};
 
 use crate::error::HlsError;
 use crate::owner_lock::OwnerGuard;
-use crate::session::{sweep_stale_sessions, HlsSession};
+use crate::session::{HlsSession, sweep_stale_sessions};
 
 const PLAYLIST_MIME: &str = "application/vnd.apple.mpegurl";
 const SEGMENT_MIME: &str = "video/mp2t";
 /// 遗留会话目录的宽限期：改动时间在此之内的无主目录不动。
 const STALE_SESSION_GRACE: Duration = Duration::from_secs(60);
+const STALE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 一个活跃会话在注册表中的登记项。
 struct SessionEntry {
@@ -48,8 +49,7 @@ impl HlsRuntime {
     /// 绑定 127.0.0.1 随机端口并启动服务线程；同时在后台清理 `temp_root` 下
     /// 无主的遗留会话目录（上次被强杀/崩溃的实例留下的）。
     pub fn new(temp_root: PathBuf) -> Result<Self, HlsError> {
-        let server = Server::http("127.0.0.1:0")
-            .map_err(|e| HlsError::Bind(format!("{e}")))?;
+        let server = Server::http("127.0.0.1:0").map_err(|e| HlsError::Bind(format!("{e}")))?;
         let addr = parse_listen_addr(&server);
         let inner = Arc::new(RuntimeInner {
             server,
@@ -84,7 +84,7 @@ impl HlsRuntime {
     }
 
     /// 打开新会话：创建独立目录、加归属锁并注册令牌路径。
-    pub fn open_session(&self, temp_root: &PathBuf) -> Result<HlsSession, HlsError> {
+    pub fn open_session(&self, temp_root: &Path) -> Result<HlsSession, HlsError> {
         let session = HlsSession::create(temp_root, self.inner.addr)?;
         // 加锁失败就不能留下无主目录（会被遗留清理误删）：直接回收并报错
         let owner = match OwnerGuard::acquire(&session.dir) {
@@ -94,17 +94,13 @@ impl HlsRuntime {
                 return Err(HlsError::SessionCreate(e));
             }
         };
-        self.inner
-            .sessions
-            .lock()
-            .expect("会话表锁中毒")
-            .insert(
-                session.token.clone(),
-                SessionEntry {
-                    dir: session.dir.clone(),
-                    owner,
-                },
-            );
+        self.inner.sessions.lock().expect("会话表锁中毒").insert(
+            session.token.clone(),
+            SessionEntry {
+                dir: session.dir.clone(),
+                owner,
+            },
+        );
         Ok(session)
     }
 
@@ -160,9 +156,14 @@ fn sweep_stale_sessions_logged(root: &Path, min_age: Duration) {
 }
 
 fn serve_loop(inner: Arc<RuntimeInner>, temp_root: PathBuf) {
+    let mut last_sweep = std::time::Instant::now();
     loop {
         if inner.stop.load(Ordering::Acquire) {
             return;
+        }
+        if last_sweep.elapsed() >= STALE_SWEEP_INTERVAL {
+            sweep_stale_sessions_logged(&temp_root, STALE_SESSION_GRACE);
+            last_sweep = std::time::Instant::now();
         }
         // 短超时轮询，保证停机标志能在 200ms 内生效
         let request = match inner.server.recv_timeout(Duration::from_millis(200)) {
@@ -175,19 +176,17 @@ fn serve_loop(inner: Arc<RuntimeInner>, temp_root: PathBuf) {
                 continue;
             }
         };
-        handle_request(&inner, &temp_root, request);
+        handle_request(&inner, request);
     }
 }
 
-fn handle_request(inner: &RuntimeInner, _temp_root: &PathBuf, request: tiny_http::Request) {
+fn handle_request(inner: &RuntimeInner, request: tiny_http::Request) {
     let method = request.method().as_str().to_owned();
     let url = request.url().to_owned();
 
     fn respond_error(request: tiny_http::Request, status: u16, body: &'static str) {
         let mut resp = Response::from_string(body).with_status_code(status);
-        if let Ok(h) =
-            Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..])
-        {
+        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..]) {
             resp = resp.with_header(h);
         }
         let _ = request.respond(resp);
@@ -213,24 +212,58 @@ fn handle_request(inner: &RuntimeInner, _temp_root: &PathBuf, request: tiny_http
         return;
     };
 
-    // 文件名不允许路径分隔符（穿越防护；会话目录本身已按令牌隔离）
-    if filename.contains('\\') || filename.contains('/') || filename.contains("..") {
+    let Some(file_path) = safe_session_file(&dir, filename) else {
         respond_error(request, 404, "not found");
         return;
-    }
-    let file_path = dir.join(filename);
+    };
     let Ok(bytes) = std::fs::read(&file_path) else {
         respond_error(request, 404, "not found");
         return;
     };
 
     let is_playlist = file_path.extension().and_then(|e| e.to_str()) == Some("m3u8");
-    let ct = if is_playlist { PLAYLIST_MIME } else { SEGMENT_MIME };
+    let ct = if is_playlist {
+        PLAYLIST_MIME
+    } else {
+        SEGMENT_MIME
+    };
     let mut resp = Response::from_data(bytes);
     if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
         resp = resp.with_header(h);
     }
     let _ = request.respond(resp);
+}
+
+fn safe_session_file(dir: &Path, filename: &str) -> Option<PathBuf> {
+    if filename.is_empty()
+        || filename.contains(['\\', '/', ':'])
+        || filename.contains("..")
+        || filename.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let mut components = Path::new(filename).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return None;
+    }
+    if !matches!(
+        Path::new(filename).extension().and_then(|ext| ext.to_str()),
+        Some("m3u8" | "ts")
+    ) {
+        return None;
+    }
+
+    let candidate = dir.join(filename);
+    let metadata = std::fs::symlink_metadata(&candidate).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
+    let canonical_file = std::fs::canonicalize(candidate).ok()?;
+    if canonical_file.parent() != Some(canonical_dir.as_path()) {
+        return None;
+    }
+    Some(canonical_file)
 }
 
 /// 把 "/<token>/<filename>" 拆成 (token, filename)；不合法返回 None。

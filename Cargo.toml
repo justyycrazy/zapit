@@ -18,6 +18,7 @@ rust-version = "1.100"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
 crossbeam-channel = "0.5"
 tiny_http = "0.12"
 uuid = { version = "1", features = ["v4"] }

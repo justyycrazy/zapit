@@ -11,8 +11,8 @@
 //!   → 标准化管线（appsrc 重放 → rtpmp2tdepay → tsdemux caps 验证编码
 //!   → H.264 直拷 + MP2→AAC-LC → hlssink2）
 //!
-//! 线程模型：单一生产线程（连接/探测/推送/总线轮询），pad-added 回调
-//! 仅经 channel 转交线程处理；Stop 经 AtomicBool + 关闭 socket 生效。
+//! 线程模型：单一生产线程（连接/探测/推送/总线轮询）；pad-added 回调在
+//! demux/rtspsrc 流线程内同步完成链接并写共享状态；Stop 经 AtomicBool 生效。
 
 pub mod config;
 pub mod descriptor;
@@ -24,15 +24,16 @@ pub mod util;
 
 pub use config::{PayloadMode, RtpSourceConfig, SourceConfig};
 pub use descriptor::{
-    plan_for, AudioCodec, HlsOutputSpec, NormalizationPlan, SourceDescriptor, VideoCodec,
+    AudioCodec, HlsOutputSpec, NormalizationPlan, SourceDescriptor, VideoCodec, plan_for,
 };
 pub use error::ProductionError;
-pub use source::{start_production, HlsTarget, ProductionEvent, ProductionHandle};
+pub use source::{HlsTarget, ProductionEvent, ProductionHandle, start_production};
 
 /// 初始化 GStreamer（幂等；进程内使用，不依赖任何外部进程）。
 pub fn ensure_gstreamer() -> Result<(), ProductionError> {
     ensure_plugin_path();
-    gstreamer::init().map_err(|e| ProductionError::PipelineBuild(format!("GStreamer 初始化失败: {e}")))
+    gstreamer::init()
+        .map_err(|e| ProductionError::PipelineBuild(format!("GStreamer 初始化失败: {e}")))
 }
 
 /// 未显式配置插件路径时，探测构建脚本定向复制的 `gstreamer-plugins/` 并
@@ -64,18 +65,27 @@ fn ensure_plugin_path() {
         if let Some(build) = dir
             .ancestors()
             .find(|a| a.file_name().is_some_and(|n| n == "build"))
+            && let Some(profile) = build.parent()
         {
-            if let Some(profile) = build.parent() {
-                candidates.push(profile.join("gstreamer-plugins"));
-            }
+            candidates.push(profile.join("gstreamer-plugins"));
         }
     }
     for c in candidates {
         if c.is_dir() {
             // SAFETY：进程内一次性环境设置，发生在 GStreamer 初始化与
             // 生产线程创建之前；进程范围内单次写入。
+            let mut paths = vec![c.clone()];
+            if let Some(parent) = c.parent() {
+                let test_plugins = parent.join("gstreamer-test-plugins");
+                if test_plugins.is_dir() {
+                    paths.push(test_plugins);
+                }
+            }
             unsafe {
-                std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &c);
+                match std::env::join_paths(paths) {
+                    Ok(value) => std::env::set_var("GST_PLUGIN_SYSTEM_PATH", value),
+                    Err(_) => std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &c),
+                }
             }
             return;
         }

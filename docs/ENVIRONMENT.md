@@ -31,9 +31,9 @@
 
 > **已知安装问题**：MSVC 安装包自带残缺的 `gstpython.dll`（依赖未安装
 > 的 Python 绑定）。进程内插件注册扫描部分加载它会损坏堆（zapit 偶发
-> 无声退出、测试偶发堆损坏的根因）。仓库的构建脚本只按白名单复制插件
-> （`target/<profile>/gstreamer-plugins/`），应用与测试都只加载这份子集，
-> 不扫描安装目录。可选的环境级措施（需管理员）：把安装目录下的
+> 无声退出、测试偶发堆损坏的根因）。仓库的构建脚本按白名单复制生产插件到
+> `gstreamer-plugins/`、测试插件到 `gstreamer-test-plugins/`，应用与测试
+> 只加载对应子集，不扫描安装目录。可选的环境级措施（需管理员）：把安装目录下的
 > `lib\gstreamer-1.0\gstpython.dll` 改名为 `.disabled`。
 
 ## 3. mpv-dev-lgpl（libmpv 开发包）
@@ -86,23 +86,39 @@ GStreamer 装在默认位置时，`<GStreamer 安装目录>` 即
   cargo test --workspace
   ```
 
-- **定向插件目录**：`media_core::ensure_gstreamer` 按测试二进制的位置把
-  `GST_PLUGIN_SYSTEM_PATH` 指向 `target/<profile>/gstreamer-plugins/`（只含
-  白名单插件，规避上文 gstpython.dll 问题）。该目录由 windows-egui 的
-  build.rs 生成，所以只跑 `cargo test -p media-core` 之前也要先
-  `cargo build --workspace`；目录不存在时测试会退回全量系统插件目录
-  （门控脚本会先检查并提示）。
+- **定向插件目录**：`media_core::ensure_gstreamer` 按测试二进制位置拼接
+  `target/<profile>/gstreamer-plugins/` 与 `gstreamer-test-plugins/` 到
+  `GST_PLUGIN_SYSTEM_PATH`（规避 gstpython.dll；生产应用只加载生产目录）。
+  目录由 windows-egui 的 build.rs 生成，所以只跑 `cargo test -p media-core`
+  之前也要先 `cargo build --workspace`；目录不存在时退回系统默认搜索路径。
 - **GStreamer 集成套件**（`tests/rtsp.rs`、`tests/production.rs`）标了
   `#[ignore]`，逐用例独立进程运行：
 
   ```bash
-  scripts/run_gated_tests.sh      # 自行按 GSTREAMER_1_0_ROOT_MSVC_X86_64 补 PATH
+  bash scripts/run_gated_tests.sh      # 自行按 GSTREAMER_1_0_ROOT_MSVC_X86_64 补 PATH
   ```
 
 - 模拟源插件：openh264enc、avenc_aac、avenc_mp2（上述 Complete 安装自带）。
 
-## 6. 可选工具
+## 6. 目标机运行前置条件
+
+开发环境已有这些组件，但不能据此假定目标机也有：
+
+- `vcruntime140.dll`：由 Microsoft Visual C++ 2015–2022 x64 Redistributable 提供；
+- `vulkan-1.dll`：由显卡驱动或 Vulkan Loader 提供，`libmpv-2.dll` 静态导入它。
+
+两项不随 staging 附带，官方来源见 THIRD-PARTY-LICENSES.md。打包环境的 PATH
+不能用于证明分发完整性；staging 验证使用
+`ZAPIT_SOAK_ISOLATE_STAGING=1 bash scripts/soak.sh 90`，默认测试
+`target/dist/windows-release/zapit.exe`，
+可用 `ZAPIT_ZAPIT_EXE` 覆盖，路径会写入日志。另需执行无 VC++、无 Vulkan 的
+干净虚拟机矩阵。
+
+## 7. 可选工具
 
 - Git Bash（仓库脚本 `scripts/*.sh` 的运行环境）
 - uv/Python 3（本地静态 HLS fixture 服务等开发辅助）
 - VLC（对照组件验证，非构建必需）
+- cargo-about 0.9.3（打包时生成完整 Rust 依赖声明）：
+  `cargo install cargo-about --locked --version 0.9.3 --features cli`；接受列表与
+  Windows target 见仓库 `about.toml`，打包脚本使用 `--frozen --fail` 严格生成。

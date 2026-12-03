@@ -1,4 +1,4 @@
-//! 生命周期集成测试：连续启停 / 最后请求换台 / 中断重连 / 重连上限。
+//! 生命周期集成测试：连续启停 / 最后请求换台 / 真实断流恢复 / 重连耗尽与闪断。
 //!
 //! 无头驱动 `Coordinator`（player 传 `None`）：HLS 就绪后停在 Loading，
 //! 但重连资格来自 `Running` 事件（was_active），不依赖真实渲染。
@@ -8,7 +8,8 @@
 //! 1. `start_stop_cycles_rtsp` — 同一 RTSP 源连续 3 轮 启动→Running→用户停止→Idle；
 //! 2. `switch_source_rtsp_then_latest_rtp` — RTSP 运行中直接换台，B→C 仅启动 C，停止取消待切换；
 //! 3. `reconnect_after_source_drop` — 运行中掐断源 → 有限重连（退避）→ 重新 Running；
-//! 4. `reconnect_limit_then_error` — 源永久离线 → 重试上限 → 明确 Error。
+//! 4. `reconnect_limit_then_error` — 源永久离线 → 3 次重试 → 明确 Error；
+//! 5. `flapping_source_exhausts_retry_budget` — 短暂恢复不清零计数，闪断同样耗尽。
 
 use std::time::{Duration, Instant};
 
@@ -184,6 +185,13 @@ fn wait_running(co: &mut Coordinator, player: &mut PlayerSlot) -> bool {
     })
 }
 
+fn wait_producing(co: &mut Coordinator, player: &mut PlayerSlot) -> bool {
+    wait_running(co, player)
+        && drive(co, player, Duration::from_secs(30), |c| {
+            matches!(c.phase, Phase::Loading | Phase::Playing)
+        })
+}
+
 fn rtsp_url(port: u16) -> String {
     format!("rtsp://127.0.0.1:{port}/stream")
 }
@@ -207,12 +215,13 @@ fn start_stop_cycles_rtsp() {
     for cycle in 1..=3 {
         start_rtsp(&mut co, port, &mut player);
         assert!(
-            wait_running(&mut co, &mut player),
-            "第 {cycle} 轮未达 Running（phase={:?} status={} error={:?}）",
+            wait_producing(&mut co, &mut player),
+            "第 {cycle} 轮未稳定产出 HLS（phase={:?} status={} error={:?}）",
             co.phase,
             co.status,
             co.error
         );
+        let session_dir = co.session_dir().expect("活跃会话目录").to_path_buf();
         co.user_stop(&mut player);
         assert!(
             drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase
@@ -221,6 +230,7 @@ fn start_stop_cycles_rtsp() {
             co.phase
         );
         assert!(co.error.is_none(), "用户停止不应产生错误: {:?}", co.error);
+        assert!(!session_dir.exists(), "第 {cycle} 轮会话目录未清理");
     }
     loop_.quit();
 }
@@ -303,40 +313,50 @@ fn switch_source_rtsp_then_latest_rtp() {
 #[test]
 fn reconnect_after_source_drop() {
     init_test_env();
-    // 用 RTP 源模拟真实中断：drop 推流器即停 UDP 数据流，生产侧
-    // receive_timeout 真实触发 Failed → 有限重连；同端口重建推流器即恢复。
-    let port = pick_free_tcp_port();
+    let port = pick_free_udp_port();
     let mut player: PlayerSlot = None;
     let mut co = Coordinator::new();
 
     let src = RtpSource::new(port);
     co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
         .expect("start_rtp");
-    assert!(wait_running(&mut co, &mut player), "初始 RTP 未达 Running");
+    assert!(wait_producing(&mut co, &mut player), "初始 RTP 未稳定产出");
+    let previous_running = co.running_sequence();
+    let previous_dir = co.session_dir().expect("首轮会话目录").to_path_buf();
 
-    // 掐断数据流，随后立即同端口重建（重连在退避后自行发起）
     drop(src);
-    let src2 = RtpSource::new(port);
-
     assert!(
-        drive(&mut co, &mut player, Duration::from_secs(60), |c| {
-            c.was_active()
-                && matches!(
-                    c.phase,
-                    Phase::WaitingForHls | Phase::Loading | Phase::Playing
-                )
+        drive(&mut co, &mut player, Duration::from_secs(40), |c| {
+            c.phase == Phase::Reconnecting && c.retry_count() == 1
         }),
-        "重连后未恢复 Running（phase={:?} status={} error={:?}）",
+        "未观察到首次真实重连（phase={:?} status={} error={:?}）",
         co.phase,
         co.status,
         co.error
     );
+    assert!(!previous_dir.exists(), "重连前旧会话目录未清理");
+
+    let src2 = RtpSource::new(port);
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(60), |c| {
+            c.running_sequence() > previous_running
+                && matches!(c.phase, Phase::Loading | Phase::Playing)
+        }),
+        "重连后未产生新一轮 Running/HLS（phase={:?} status={} error={:?}）",
+        co.phase,
+        co.status,
+        co.error
+    );
+    let new_dir = co.session_dir().expect("重连会话目录").to_path_buf();
+    assert_ne!(new_dir, previous_dir);
+
     co.user_stop(&mut player);
     assert!(
         drive(&mut co, &mut player, Duration::from_secs(15), |c| c.phase
             == Phase::Idle),
         "重连后停止未收敛"
     );
+    assert!(!new_dir.exists(), "重连后的会话目录未清理");
     drop(src2);
 }
 
@@ -344,43 +364,95 @@ fn reconnect_after_source_drop() {
 #[test]
 fn reconnect_limit_then_error() {
     init_test_env();
-    let port = pick_free_tcp_port();
+    let port = pick_free_udp_port();
     let mut player: PlayerSlot = None;
     let mut co = Coordinator::new();
 
     let src = RtpSource::new(port);
     co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
         .expect("start_rtp");
-    assert!(wait_running(&mut co, &mut player), "初始 RTP 未达 Running");
-
-    // 永久离线：数据流不再恢复
+    assert!(wait_producing(&mut co, &mut player), "初始 RTP 未稳定产出");
     drop(src);
 
-    // 现实现语义：一次自动重连失败后（was_active 在重连启动时被复位），
-    // 停止收敛回 Idle，错误经 error 字段呈现，用户可从 Idle 再次启动。
+    let mut max_retry = 0;
     assert!(
-        drive(&mut co, &mut player, Duration::from_secs(90), |c| {
-            c.phase == Phase::Idle && c.error.is_some()
+        drive(&mut co, &mut player, Duration::from_secs(100), |c| {
+            max_retry = max_retry.max(c.retry_count());
+            c.phase == Phase::Error
         }),
-        "中断后未收敛为 Idle+明确错误（phase={:?} status={} error={:?}）",
+        "永久离线未收敛为 Error（phase={:?} status={} error={:?}）",
         co.phase,
         co.status,
         co.error
     );
-    // 收敛干净：可以再次启动（Idle 是合法起点）
+    assert_eq!(max_retry, 3, "自动重连次数不符");
+    assert!(co.error.is_some());
+    assert!(co.session_dir().is_none(), "Error 前未关闭会话");
+
     let src2 = RtpSource::new(port);
     co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
-        .expect("restart start_rtp");
+        .expect("Error 后重新开始");
     assert!(
-        wait_running(&mut co, &mut player),
-        "Idle 后重新启动失败（phase={:?} status={} error={:?}）",
+        wait_producing(&mut co, &mut player),
+        "Error 后重新启动失败（phase={:?} status={} error={:?}）",
         co.phase,
         co.status,
         co.error
     );
     co.user_stop(&mut player);
-    drive(&mut co, &mut player, Duration::from_secs(15), |c| {
+    assert!(drive(&mut co, &mut player, Duration::from_secs(15), |c| {
         c.phase == Phase::Idle
-    });
+    }));
     drop(src2);
+}
+
+/// 用例 5：短暂恢复不能清空重连预算；连续闪断最终同样收敛。
+#[test]
+fn flapping_source_exhausts_retry_budget() {
+    init_test_env();
+    let port = pick_free_udp_port();
+    let mut player: PlayerSlot = None;
+    let mut co = Coordinator::new();
+    let mut source = Some(RtpSource::new(port));
+    co.start_rtp(format!("rtp://127.0.0.1:{port}"), &mut player)
+        .expect("start_rtp");
+    assert!(wait_producing(&mut co, &mut player), "初始 RTP 未稳定产出");
+
+    for attempt in 1..=3 {
+        let previous_running = co.running_sequence();
+        drop(source.take());
+        assert!(
+            drive(&mut co, &mut player, Duration::from_secs(40), |c| {
+                c.phase == Phase::Reconnecting && c.retry_count() == attempt
+            }),
+            "闪断第 {attempt} 次未进入预期重连（phase={:?} retry={} error={:?}）",
+            co.phase,
+            co.retry_count(),
+            co.error
+        );
+        if attempt < 3 {
+            source = Some(RtpSource::new(port));
+            assert!(
+                drive(&mut co, &mut player, Duration::from_secs(45), |c| {
+                    c.running_sequence() > previous_running
+                        && matches!(c.phase, Phase::Loading | Phase::Playing)
+                }),
+                "闪断第 {attempt} 次恢复失败（phase={:?} error={:?}）",
+                co.phase,
+                co.error
+            );
+        }
+    }
+
+    assert!(
+        drive(&mut co, &mut player, Duration::from_secs(45), |c| {
+            c.phase == Phase::Error
+        }),
+        "连续闪断未耗尽重连预算（phase={:?} retry={} error={:?}）",
+        co.phase,
+        co.retry_count(),
+        co.error
+    );
+    assert_eq!(co.retry_count(), 3);
+    assert!(co.session_dir().is_none());
 }

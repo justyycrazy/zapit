@@ -68,7 +68,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | 2 | 多 slice H.264（每帧 4-5 slice） | 未预见 | ES 分支强制 `alignment=au` 聚合：每 PES=完整帧+完整 PTS、分段对齐 IDR；修复 mpv/ffmpeg 丢包与马赛克 | `283a689`→`ad2df18` |
 | 3 | token 型 RTSP 服务 | 未预见 | before-send 信号重写 SETUP URI 保留原 query；独立凭据经 rtspsrc 属性传入 | `e5d248e`、`706af38` |
 | 4 | 状态机相位 | ResolvingSource/BuildingPipeline/Ready 独立相位 | 合并进 Connecting/ProbingPayload/Loading；新增 Error 相位 | `894fd5f` |
-| 5 | 重连耗尽语义 | "进入明确错误状态" | 回 Idle + `error` 字段呈现（UI 红字），可从 Idle 直接重启 | `894fd5f`，测试按现状锁定 |
+| 5 | 重连耗尽语义 | "进入明确错误状态" | 最多 3 次重连，连续稳定 30 秒才重置计数；耗尽并清理后进入 Error，可直接重启 | 本轮生命周期 5 用例 |
 | 6 | 动态 pad 链接 | 未预见细节 | pad-added 回调内同步链接（异步决策 → NOT_LINKED）；动态管线停在 PAUSED 等数据流后再确认 PLAYING | 阶段 2/3 |
 | 7 | hlssink2 滚动删除旧分片失败 | 上游 post ERROR，总线错误一律致命 | 细分降级为告警：后果仅是旧分片残留（m3u8 已不引用），对播放无影响、会话继续；其余总线错误仍致命。回归 `rtsp_fragment_delete_survives` | `—` |
 | 8 | TS 中 AAC（真实组播源实测 AAC-LC 48k/2ch） | 计划外：原按"MP2 hint 门控"直接报不支持 | 条件归一：达标（LC/48k/2ch）直通（零代损零转码），否则解码转码归一——输出规格恒定，老平台解码器只需覆盖 AAC-LC；音频编码由 tsdemux caps 现场确认（描述符 hint 不再先行门控） | `—` |
@@ -90,7 +90,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | 9 | 播放器只收本机 HLS URL | ✅ 已验证 | 架构边界 + 随机端口/UUID 令牌 |
 | 10 | OpenGL Render API→FBO→egui | ✅ 已验证 | 阶段1 垂直验证 + 全部 e2e 截图 |
 | 11 | 硬解失败软解回退+日志 | ✅ 已验证 | hwdec-current 观察 + SoftwareDecodeFallback 事件 |
-| 12 | 停止/重连/切换不叠加资源 | ✅ 已验证 | lifecycle 4/4（连续启停×3、切换、重连） |
+| 12 | 停止/重连/切换不叠加资源 | ✅ 已验证 | lifecycle 5/5 + pipeline 弱引用销毁回归；RTSP 目录逐轮清理 |
 | 13 | 不泄露完整敏感 URL | ✅ 已验证 | sanitize/redact 全链 + 提交敏感串检查 |
 | 14 | 无 WebView/FFmpeg 进程/每客户端转码 | ✅ 已验证 | 架构约束 |
 | 15 | 不用 CPU RGBA 主路线 | ✅ 已验证 | 仅 FBO 合成路线 |
@@ -101,13 +101,17 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 
 | 套件 | 数量 | 说明 |
 |------|------|------|
-| media-core 单元 | 39 | 配置/描述符/脱敏/错误分类/SPS 探测/视频 PTS 归一等 + **RTP 端口复用**（组播同端口可绑两个接收者、单播第二个绑定失败；组播 URL 默认复用、单播 URL 默认不复用） |
-| media-core `tests/rtsp.rs` | 17 | 真实 gst-rtsp-server 全链 + 假服务器负路径 + **多 slice AU 对齐回归**（x264enc sliced-threads，锁定 ad2df18）+ **规格归一化回归**（44.1kHz/单声道 MP2 源 → 输出 AAC 48k/立体声）+ **TS 中 AAC 条件归一回归**（达标直通 / 非达标转码）+ **ES 中 AAC 条件归一回归**（直通 / 转码）+ **ES 视频 SPS 门控中途加入回归**（长 GOP）+ **分片删除降级回归**（占用旧分片 → 会话存活）；标 `#[ignore]`（默认不运行、不虚报），经 `scripts/run_gated_tests.sh` 逐用例运行（Linux 上为 16 个：分片删除降级用例依赖 Windows 文件共享语义） |
+| media-core 单元 | 52 + 1 门控 | 默认 52 通过；另有 pipeline 弱引用销毁门控。覆盖配置/脱敏/错误分类/RTP 断流与端口/线程有界退出等 |
+| media-core `tests/rtsp.rs` | 18 | 真实 gst-rtsp-server 全链、精确负路径、AU/规格归一，以及 **Running 后媒体停止但控制连接保持 → RtspTimeout**；标 `#[ignore]`，经 `scripts/run_gated_tests.sh` 逐用例运行（Linux 上为 17 个：分片删除降级用例依赖 Windows 文件共享语义） |
 | media-core `tests/production.rs` | 1 | RTP 全链；标 `#[ignore]`，同一脚本运行 |
-| 门控回归记录 | 18/18 | 2026-12-02 经 `scripts/run_gated_tests.sh` 逐进程全量通过（含组播真源复验、多 slice 回归、规格归一化回归、TS/ES 中 AAC 条件归一回归、ES 门控中途加入回归与分片删除降级回归；同进程整跑会挂死/堆损坏，见 BUILD.md 已知问题 2）。2026-12-03 改为 `#[ignore]` 门控后复验：Windows 17 + 1 全量通过；Linux（WSL Ubuntu 26.04，GStreamer 1.28.2）16 + 1 全量通过，默认 `cargo test` 两平台均只编译不运行 |
+| 门控回归记录 | Windows 20/20；Linux 19/19 | 2026-12-03 本轮逐进程全量通过（Windows 18 RTSP + production + pipeline 销毁；Linux 17 RTSP + 同两项）。Linux 默认测试 hls-runtime 12、media-core 52 通过；分片删除告警不含路径 |
 | hls-runtime 单元 | 11 | 会话/令牌/就绪检测 + 归属锁（持锁期间有主、句柄关闭后无主、无锁文件与残留锁文件均为无主）+ **遗留会话目录清理回归**（无主目录删除、持锁目录不动、宽限期内不动） |
-| windows-egui 单元 | 17 | 频道表解析/校验/选源与持久化往返（lib 12）；**窗口尺寸下限检查**（bin 5：打开时抬到 720×480、尺寸变化时再检查、最小化/未变化不动） |
-| windows-egui `tests/lifecycle.rs` | 4 | 连续启停/切换源/中断重连/耗尽收敛；默认必跑 |
+| windows-egui 单元 | 21 | 频道表 12 + 协调器 4（lib 16）；窗口尺寸 5（bin） |
+| windows-egui `tests/lifecycle.rs` | 5 | 连续启停/换台/真实断流恢复/永久离线 3 次耗尽/连续闪断耗尽；断言新 Running 代数与会话目录清理，默认必跑 |
+| release 生命周期 | 5/5 | 本轮 remap 变体复验通过，165.48s |
+| release 路径与许可守卫 | 50 PE + 文本 / 11 文件 | remap 后 `C:\Users\` 命中 0；licenses 含运行时原文及 cargo-about 全依赖 JSON；失败回滚保持旧包哈希不变；registry 归一、SkipBuild 过期拒绝、奇数偏移 UTF-16 与层级 config 守卫、24h 临时目录清理及 debug 变体均通过 |
+| staging 端到端 | 120s | 本轮正式 staging 模拟 RTP：21 样本，优雅退出、0 残留/转储/错误、最大分片年龄 1s，资源门禁通过 |
+| 隔离 staging 冒烟 | 90s + 缺 DLL 负路径 | 不显式指定 exe，summary 确认默认路径为 `target/dist/windows-release/zapit.exe`；移走直接导入的 `gstapp-1.0-0.dll` 后按预期失败，随后恢复 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |
 
 已知环境问题：测试二进制首次执行偶发 `STATUS_HEAP_CORRUPTION`（GStreamer

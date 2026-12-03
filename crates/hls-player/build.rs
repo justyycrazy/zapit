@@ -12,7 +12,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MPV_DEV_DIR");
 
     let Ok(dir) = env::var("MPV_DEV_DIR") else {
-        println!("cargo:warning=未设置 MPV_DEV_DIR：链接将找不到 mpv.lib（指向 mpv-dev-lgpl 解压根目录后重试）");
+        println!(
+            "cargo:warning=未设置 MPV_DEV_DIR：链接将找不到 mpv.lib（指向 mpv-dev-lgpl 解压根目录后重试）"
+        );
         return;
     };
     let dir = PathBuf::from(dir);
@@ -29,7 +31,9 @@ fn main() {
     // 开发便利：把 libmpv-2.dll 复制到 target/<profile>/ 旁，使 cargo run 可直接加载。
     // OUT_DIR = target/<profile>/build/hls-player-*/out；
     // 通过定位名为 "build" 的祖先目录，其父目录即 target/<profile>（对多层 hash 目录稳健）。
-    let Ok(out_dir) = env::var("OUT_DIR") else { return };
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        return;
+    };
     let out_dir = PathBuf::from(out_dir);
     let mut profile_dir: Option<PathBuf> = None;
     for ancestor in out_dir.ancestors() {
@@ -38,12 +42,18 @@ fn main() {
             break;
         }
     }
-    let Some(profile_dir) = profile_dir else { return };
+    let Some(profile_dir) = profile_dir else {
+        return;
+    };
     let src_dll = dir.join("libmpv-2.dll");
     let dst_dll = profile_dir.join("libmpv-2.dll");
     if src_dll.is_file()
-        && (std::fs::metadata(&src_dll).ok().and_then(|m| m.modified().ok())
-            != std::fs::metadata(&dst_dll).ok().and_then(|m| m.modified().ok()))
+        && (std::fs::metadata(&src_dll)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            != std::fs::metadata(&dst_dll)
+                .ok()
+                .and_then(|m| m.modified().ok()))
     {
         match std::fs::copy(&src_dll, &dst_dll) {
             Ok(_) => println!("cargo:warning=已复制 libmpv-2.dll → {}", dst_dll.display()),

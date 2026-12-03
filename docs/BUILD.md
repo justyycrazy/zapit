@@ -12,8 +12,11 @@
 ## 构建
 
 ```bash
-cargo build -p windows-egui          # 产物 target/<profile>/zapit.exe
-cargo build --release                # 发布构建（thin LTO）
+cargo build -p windows-egui          # 开发构建，产物 target/<profile>/zapit.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows.ps1
+# 默认用动态 remap 构建、cargo-about 生成 Rust 声明，在临时目录扫描后原子替换；
+# -SkipBuild 会校验声明与 cargo tree 一致；超过 24 小时的受管临时目录会清理；
+# 正式分发目录：target/dist/windows-release（不是整个 target/release）
 ```
 
 - 前置条件见 [ENVIRONMENT.md](ENVIRONMENT.md)。
@@ -22,22 +25,25 @@ cargo build --release                # 发布构建（thin LTO）
   - 安装根不写死：依次取 `PKG_CONFIG_PATH` 中含 `gstreamer-1.0.pc` 的目录
     的上两级、安装包自动设置的 `GSTREAMER_1_0_ROOT_MSVC_X86_64`；都找不到
     则告警并跳过复制（此时运行需自行把 GStreamer bin 加进 PATH）；
-  - 插件：白名单（代码实际使用的元素 + rtspsrc/hlssink2 运行时隐含
-    依赖 + 测试模拟源元件，`PLUGIN_ALLOWLIST` 共 21 个），天然排除
-    残缺的 `gstpython.dll`（堆损坏根因，见已知问题 1）；
-  - bin 运行时库：以 zapit 直接链接的 gst 核心库 + 白名单插件的
-    **PE 导入表依赖闭包**计算子集（数量随 GStreamer 安装的导入表
-    浮动，当前 34 个），不会漏依赖；
+  - 插件分目录：16 个生产插件复制到 `gstreamer-plugins/`，5 个模拟源/回归
+    插件复制到 `gstreamer-test-plugins/`；均排除残缺的 `gstpython.dll`；
+  - bin 运行时库：分别计算生产、生产+测试的 **PE 导入表依赖闭包**。
+    target 保留开发测试全集，`zapit-runtime-manifest.txt` 只记录生产子集；
+    打包脚本据此生成 staging，不把 x264 或其测试专用依赖带入正式包；
   - 历史全量复制的多余 DLL 会在下次构建时自动清理；
   - **维护**：代码新增 GStreamer 元素时，用 `gst-inspect-1.0 <元素名>`
-    反查宿主 DLL 并同步 build.rs 的 `PLUGIN_ALLOWLIST`（缺漏会在运行
-    时报"创建元素失败"，回补即可）；
+    反查宿主 DLL，并按用途同步 `RUNTIME_PLUGIN_ALLOWLIST` 或
+    `TEST_PLUGIN_ALLOWLIST`（缺漏会在运行时报"创建元素失败"）；
   - `main.rs` 把 `GST_PLUGIN_SYSTEM_PATH` 指向 exe 旁插件目录——
     双击启动无需系统 PATH。
 - **分发注意**：`libmpv-2.dll` 在开发构建时由 hls-player 的 build.rs 从
   `MPV_DEV_DIR` 复制到 `target/<profile>/`，**对外分发**仍须随 exe 携带
   （取自 mpv-dev-lgpl 包）；MSVC 导入库 `mpv.lib` 用
   `scripts/gen_mpv_import_lib.ps1` 生成（见 ENVIRONMENT.md）。
+- **目标机前置条件（不随包）**：Microsoft Visual C++ 2015–2022 x64
+  Redistributable（提供 `vcruntime140.dll`）与 Vulkan Loader（`vulkan-1.dll`，
+  通常随显卡驱动安装）。即使使用 OpenGL，`libmpv-2.dll` 也静态导入后者；
+  链接见 THIRD-PARTY-LICENSES.md，干净机必须按清单实测。
 
 ## 运行
 
@@ -115,10 +121,10 @@ cargo build --release                # 发布构建（thin LTO）
 
 ### 日志
 
-- tracing 与 libmpv 内部日志均写 **stdout**（实测 stderr 为空）。tracing 由
-  `RUST_LOG` 过滤，缺省 `info,zapit=debug`；libmpv `terminal=true`，msg-level
-  见 `hls-player/src/lib.rs`（debug 构档 `vo=debug`，release 为 `info`）。
-  release 构档无控制台（`windows_subsystem=windows`），需重定向 stdout 才能采集；
+- tracing 同时写 **stdout** 与 `%LOCALAPPDATA%\Zapit\logs\zapit.log.<日期>`
+  （每日滚动、非阻塞写入），由 `RUST_LOG` 过滤，缺省 `info,zapit=debug`；
+  release 无控制台时也会保留 tracing 文件。libmpv 内部日志仍写 stdout，
+  `terminal=true`，msg-level 见 `hls-player/src/lib.rs`，需要时用重定向采集；
 - debug 构档可见的 `[vo/libmpv] mpv_render_context_render() not being called
   or stuck.` 是 mpv VO 的 200 ms 看门狗（verbose 级）：嵌入方超过 200 ms 没调用
   `mpv_render_context_render()` 取帧，就丢弃该帧并打印，不是错误。起播瞬间
@@ -132,23 +138,38 @@ cargo build --release                # 发布构建（thin LTO）
 ```bash
 export PATH="$(cygpath -u "$GSTREAMER_1_0_ROOT_MSVC_X86_64")/bin:$PATH"   # Git Bash，见 ENVIRONMENT.md
 cargo test --workspace          # 单元测试 + 默认运行的集成测试
-scripts/run_gated_tests.sh      # GStreamer 集成套件（逐用例独立进程）
+bash scripts/run_gated_tests.sh      # GStreamer 集成套件（逐用例独立进程）
 ```
 
 - `media-core`、`hls-runtime`、`windows-egui` 的单元测试默认运行；
-- `media-core` 的 GStreamer 集成测试（`tests/rtsp.rs` 17 个、
-  `tests/production.rs` 1 个：RTP 全链、RTSP 全链/负路径，本地
-  gst-rtsp-server 模拟源）一律标 `#[ignore]`——默认 `cargo test` 只编译
-  不运行，不虚报通过。经 `scripts/run_gated_tests.sh` 运行：用例清单自动
-  枚举，逐用例独立进程（原因见已知问题 2），日志在 `target/gated-logs/`；
-- 测试只加载 build.rs 定向复制的插件：`media_core::ensure_gstreamer` 按测试
-  二进制的位置找到 `target/<profile>/gstreamer-plugins/` 并设置
-  `GST_PLUGIN_SYSTEM_PATH`。目录不存在时 media-core 的测试退回系统默认
-  搜索路径（门控脚本会先检查该目录并提示先构建），lifecycle 测试直接
-  失败并提示先构建；
-- `windows-egui` 生命周期集成测试（`tests/lifecycle.rs`）：连续启停 /
-  最后请求换台 / 手动停止取消待切换 / 中断重连 / 重试上限——无头驱动
-  Coordinator（播放器传 `None`），依赖本地模拟源，全程约 2 分钟。
+- `media-core` 的 GStreamer 集成测试（`tests/rtsp.rs` 18 个、
+  `tests/production.rs` 1 个）及 pipeline 销毁回归一律标 `#[ignore]`——默认
+  `cargo test` 只编译不运行。经 `scripts/run_gated_tests.sh` 逐用例独立进程
+  运行（原因见已知问题 2），日志在 `target/gated-logs/`；
+- 测试同时加载 `gstreamer-plugins/` 与 `gstreamer-test-plugins/`：
+  `media_core::ensure_gstreamer` 按测试二进制位置拼接 `GST_PLUGIN_SYSTEM_PATH`。
+  目录不存在时退回系统默认搜索路径（门控脚本会先检查并提示先构建），
+  lifecycle 测试直接失败并提示先构建；
+- `windows-egui` 生命周期集成测试（`tests/lifecycle.rs`）共 5 个：连续启停 /
+  换台 / 断流后恢复 / 永久离线 3 次重连耗尽 / 连续闪断耗尽。测试先确认 HLS
+  产出，再观察真实 Reconnecting 与新 Running 代数，并检查会话目录清理；
+  无头驱动 Coordinator（播放器传 `None`），串行运行约 3 分钟。
+
+### 长跑与真实源脚本
+
+两个脚本仅适用于 **Windows + Git Bash + PowerShell**，不驱动 Linux GUI：
+- `bash scripts/soak.sh [秒数] [rtp://地址]`：模拟源长跑或真实 RTP 观察，采集内存、
+  句柄、线程、分片新鲜度和退出收敛。默认资源门禁为样本≥10、句柄/线程增幅
+  ≤25%、内存增幅≤50%；可用 `ZAPIT_SOAK_SAMPLE_EVERY`、`ZAPIT_SOAK_MIN_SAMPLES`
+  及 `ZAPIT_SOAK_MAX_{HANDLE,THREAD,PRIV}_GROWTH_PCT` 调整。正式 staging 验证
+  使用 `ZAPIT_SOAK_ISOLATE_STAGING=1 bash scripts/soak.sh 90`，默认被测对象为
+  `target/dist/windows-release/zapit.exe`；可用 `ZAPIT_ZAPIT_EXE` 显式覆盖。
+  仅 zapit 子进程使用系统 PATH 并清除 `GST*`，模拟源仍保留开发环境，实际 exe
+  路径写入 `watcher.log` 与 `summary.txt`；验收须同时记录正向 PASS 与故意移走
+  一个核心 DLL 后的预期失败，恢复后再复核完整性；
+- `bash scripts/sample_real_source.sh <RTSP_URL> [秒数]`：受控真实 RTSP 采样，
+  经 Windows PID 管理进程并保留每次重启日志。URL 中凭据/token 仅经环境传给
+  被测进程，调用者仍需保护命令历史和采样目录。
 
 ## 已知行为
 
@@ -158,14 +179,15 @@ scripts/run_gated_tests.sh      # GStreamer 集成套件（逐用例独立进程
 - 本机 HLS HTTP 服务随应用启动创建、退出时停止（127.0.0.1 随机端口；没有
   会话时任何请求都是 404）；
 - HLS 会话目录：`%TEMP%\zapit-hls\<uuid>\`（停止/退出时清理），内含 `.owner`
-  归属锁（std 文件锁，所有平台一致）。应用启动时在后台线程清理无主目录——
-  锁未被任何进程持有、且目录超过 60 秒未改动——上次被强杀/崩溃的实例遗留的
-  目录由此回收；不播放也会清理。强杀后一分钟内重启时遗留目录仍在宽限期内，
-  留到下次启动清理；
+  归属锁（std 文件锁，所有平台一致）。应用启动时及运行中每分钟清理无主目录——
+  仅处理 32 位十六进制 UUID 会话目录，且锁未被任何进程持有、目录超过 60 秒
+  未改动；上次被强杀/崩溃或暂时删除失败的目录由此回收。宽限期内仍保留；
 - RTP 端口复用（SO_REUSEADDR）：组播地址默认开启，同机多个实例可同看一组
   （各自绑同一端口、各收各的数据）；单播地址默认关闭，同端口已有接收者时
   第二个实例立即报“UDP 绑定失败”（单播只会投递给其中一个接收者，复用会
   让另一边悄悄无数据）；
+- RTP/RTSP 播放中连续 12 秒无媒体数据会判定断流；曾建立的会话最多自动
+  重连 3 次（2 秒退避），连续稳定产出 30 秒后才重置重连计数，耗尽进入 Error；
 - HLS 播放地址为随机端口 + 会话 UUID，令牌不可预测；
 - 敏感 URL 约束：RTSP token/凭据不进源码、日志、UI 展示（展示经
   `sanitize_rtsp_url` 脱敏）与提交记录。

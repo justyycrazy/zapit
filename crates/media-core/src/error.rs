@@ -4,7 +4,7 @@
 
 use thiserror::Error;
 
-use crate::util::redact_rtsp_urls;
+use crate::util::redact_diagnostic_text;
 
 /// 生产核心错误：保留来源上下文，UI 层负责中文摘要与脱敏。
 #[derive(Debug, Error, PartialEq, Clone)]
@@ -74,7 +74,7 @@ impl ProductionError {
     /// 对错误文本中的 rtsp:// URL 做脱敏（保留各变体类型不变）。
     pub fn redacted(self) -> Self {
         fn r(m: &str) -> String {
-            redact_rtsp_urls(m)
+            redact_diagnostic_text(m)
         }
         match self {
             ProductionError::InvalidConfig(m) => ProductionError::InvalidConfig(r(&m)),

@@ -8,7 +8,7 @@
 //! 覆盖矩阵：
 //! - TCP 成功（真实 gst-rtsp-server，MP2T 工厂）→ 全链 HLS + 停止
 //! - Auto 成功（同服务器，默认协商）
-//! - SDP/编码不支持（真实服务器 H.264 ES 工厂 → 明确报错）
+//! - 视频-only H.264 ES（真实服务器）→ MissingStreams 精确分类
 //! - 连接拒绝（无监听端口）
 //! - Transport 不支持（假服务器 SETUP → 461）
 //! - PLAY 成功但无 RTP（假服务器握手后静默）
@@ -85,6 +85,14 @@ const MP2T_LAUNCH: &str = "( \
     audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
     audioconvert ! avenc_mp2 bitrate=128000 ! mux. )";
 
+const PAUSABLE_MP2T_LAUNCH: &str = "( \
+    videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+    videoconvert ! openh264enc enable-frame-skip=false bitrate=500000 gop-size=25 ! \
+    h264parse config-interval=-1 ! mpegtsmux name=mux ! valve name=media_valve drop=false ! \
+    rtpmp2tpay name=pay0 pt=33 \
+    audiotestsrc wave=pink-noise is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+    audioconvert ! avenc_mp2 bitrate=128000 ! mux. )";
+
 /// H.264 ES 视频-only 工厂（无音频：验证 ES 形态缺流的诊断路径）。
 const H264_ES_LAUNCH: &str = "( \
     videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=25/1 ! \
@@ -149,6 +157,52 @@ fn spawn_rtsp_server(launch: &str) -> (u16, gstreamer::glib::MainLoop) {
     panic!("spawn_rtsp_server: attach 重试超时（端口持续被占）");
 }
 
+fn spawn_pausable_rtsp_server() -> (
+    u16,
+    gstreamer::glib::MainLoop,
+    std::sync::Arc<std::sync::Mutex<Option<gstreamer::Element>>>,
+) {
+    use gstreamer_rtsp_server::prelude::*;
+
+    let valve = std::sync::Arc::new(std::sync::Mutex::new(None));
+    for _ in 0..10 {
+        let server = gstreamer_rtsp_server::RTSPServer::new();
+        server.set_address("127.0.0.1");
+        let mounts = server.mount_points().expect("挂载点");
+        let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
+        factory.set_launch(PAUSABLE_MP2T_LAUNCH);
+        factory.set_shared(true);
+        let valve_slot = std::sync::Arc::clone(&valve);
+        factory.connect_media_constructed(move |_factory, media| {
+            let element = media.element();
+            let Ok(pipeline) = element.dynamic_cast::<gstreamer::Bin>() else {
+                return;
+            };
+            let media_valve = pipeline.by_name("media_valve").expect("media_valve");
+            *valve_slot.lock().expect("valve 锁") = Some(media_valve);
+        });
+        mounts.add_factory("/stream", factory);
+
+        let port = pick_free_tcp_port();
+        server.set_service(&port.to_string());
+        let main_loop = gstreamer::glib::MainLoop::new(None, false);
+        if server.attach(Some(&main_loop.context())).is_err() {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let ml = main_loop.clone();
+        std::thread::Builder::new()
+            .name("rtsp-pausable-server".into())
+            .spawn(move || {
+                let _keep_alive = server;
+                ml.run();
+            })
+            .expect("启动服务线程");
+        return (port, main_loop, valve);
+    }
+    panic!("spawn_pausable_rtsp_server: attach 重试超时");
+}
+
 // ==================== 假 RTSP 服务器（负路径） ====================
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,7 +245,9 @@ fn read_rtsp_request(stream: &mut TcpStream) -> Option<FakeRequest> {
     let cseq = lines
         .filter_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("CSeq").then(|| v.trim().to_string())
+            k.trim()
+                .eq_ignore_ascii_case("CSeq")
+                .then(|| v.trim().to_string())
         })
         .next()
         .unwrap_or_else(|| "0".into());
@@ -315,11 +371,11 @@ fn hls_ready(dir: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("index.m3u8")) else {
         return false;
     };
-    text.lines()
-        .map(str::trim)
-        .any(|l| !l.is_empty() && !l.starts_with('#') && {
+    text.lines().map(str::trim).any(|l| {
+        !l.is_empty() && !l.starts_with('#') && {
             dir.join(l).metadata().map(|m| m.len() > 0).unwrap_or(false)
-        })
+        }
+    })
 }
 
 /// 轮询事件直至断言条件满足或超时。
@@ -344,11 +400,7 @@ fn wait_events(
 // ==================== TS 中 AAC：条件归一 ====================
 
 /// AAC-in-TS 全链用例骨架：跑通生产后断言描述符音频编码与输出分片规格。
-fn run_aac_ts_case(
-    case_id: &str,
-    launch: &str,
-    expect_spec: (i32, i32),
-) {
+fn run_aac_ts_case(case_id: &str, launch: &str, expect_spec: (i32, i32)) {
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(launch);
@@ -409,13 +461,9 @@ fn run_aac_ts_case(
     assert!(stopped, "{case_id}: 停止后未收到 Stopped");
 
     let segment = last_segment(&dir).expect("无分片");
-    let (rate, channels) = probe_aac_spec(&segment)
-        .expect("分片内未解析到带 rate/channels 的音频 caps");
-    assert_eq!(
-        (rate, channels),
-        expect_spec,
-        "{case_id}: 输出音频规格不符"
-    );
+    let (rate, channels) =
+        probe_aac_spec(&segment).expect("分片内未解析到带 rate/channels 的音频 caps");
+    assert_eq!((rate, channels), expect_spec, "{case_id}: 输出音频规格不符");
 
     handle.join();
     let _ = std::fs::remove_dir_all(&dir);
@@ -446,8 +494,7 @@ fn last_segment(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let text = std::fs::read_to_string(dir.join("index.m3u8")).ok()?;
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .last()
+        .rfind(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|name| dir.join(name))
 }
 
@@ -494,9 +541,7 @@ fn probe_aac_spec(segment: &std::path::Path) -> Option<(i32, i32)> {
     // 两支都必须经 queue：tsdemux 单线程顺序推 pad，直连 fakesink 会在
     // 预滚 push 上阻塞、饿死另一支（与生产管线拓扑同一约束）
     demux.connect_pad_added(move |_d, pad| {
-        let caps = pad
-            .current_caps()
-            .unwrap_or_else(|| pad.query_caps(None));
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
         let is_audio = caps.iter().any(|s| s.name().starts_with("audio"));
         let sink = if is_audio {
             audio_queue.static_pad("sink")
@@ -513,14 +558,11 @@ fn probe_aac_spec(segment: &std::path::Path) -> Option<(i32, i32)> {
     let sink_pad = audio_sink.static_pad("sink")?;
     let found_capture = found.clone();
     sink_pad.connect_notify(Some("caps"), move |pad, _| {
-        if let Some(caps) = pad.current_caps() {
-            if let Some(s) = caps.structure(0) {
-                if let (Ok(rate), Ok(channels)) =
-                    (s.get::<i32>("rate"), s.get::<i32>("channels"))
-                {
-                    *found_capture.lock().expect("caps 锁") = Some((rate, channels));
-                }
-            }
+        if let Some(caps) = pad.current_caps()
+            && let Some(s) = caps.structure(0)
+            && let (Ok(rate), Ok(channels)) = (s.get::<i32>("rate"), s.get::<i32>("channels"))
+        {
+            *found_capture.lock().expect("caps 锁") = Some((rate, channels));
         }
     });
 
@@ -528,7 +570,7 @@ fn probe_aac_spec(segment: &std::path::Path) -> Option<(i32, i32)> {
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let result = loop {
-        if let Some(spec) = found.lock().expect("caps 锁").clone() {
+        if let Some(spec) = *found.lock().expect("caps 锁") {
             break Some(spec);
         }
         if Instant::now() >= deadline {
@@ -596,8 +638,8 @@ fn rtsp_mp2_44100_mono_normalized() {
 
     // 核心断言：44.1kHz/单声道 MP2 源 → 输出 AAC 必须归一化 48kHz/立体声
     let segment = last_segment(&dir).expect("无分片");
-    let (rate, channels) = probe_aac_spec(&segment)
-        .expect("分片内未解析到带 rate/channels 的音频 caps");
+    let (rate, channels) =
+        probe_aac_spec(&segment).expect("分片内未解析到带 rate/channels 的音频 caps");
     assert_eq!(rate, 48000, "采样率未归一化（capsfilter 未生效？）");
     assert_eq!(channels, 2, "声道未归一化（capsfilter 未生效？）");
 
@@ -783,6 +825,61 @@ fn rtsp_tcp_full_chain() {
 
 #[test]
 #[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
+fn rtsp_media_timeout_after_running() {
+    use gstreamer::prelude::*;
+
+    init_logging();
+    let (port, loop_, valve) = spawn_pausable_rtsp_server();
+    let dir = std::env::temp_dir().join(format!("zapit-rtsp-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建会话目录");
+    let handle = start_production(
+        rtsp_config(port, TransportMode::Tcp, Duration::from_secs(2)),
+        hls_target(&dir),
+    )
+    .expect("启动生产");
+
+    let mut running = false;
+    wait_events(&handle, Instant::now() + Duration::from_secs(45), |ev| {
+        if matches!(ev, ProductionEvent::Running) {
+            running = true;
+            true
+        } else {
+            false
+        }
+    });
+    assert!(running, "初始媒体未达 Running");
+    let mut media_valve = None;
+    for _ in 0..50 {
+        if let Some(value) = valve.lock().expect("valve 锁").take() {
+            media_valve = Some(value);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let media_valve = media_valve.expect("媒体 valve");
+    media_valve.set_property("drop", true);
+
+    let mut failed = None;
+    wait_events(&handle, Instant::now() + Duration::from_secs(10), |ev| {
+        if let ProductionEvent::Failed(error) = ev {
+            failed = Some(error.clone());
+            true
+        } else {
+            false
+        }
+    });
+    assert!(
+        matches!(failed, Some(ProductionError::RtspTimeout(_))),
+        "媒体中断分类不符: {failed:?}"
+    );
+    handle.stop();
+    handle.join();
+    std::fs::remove_dir_all(&dir).expect("生产销毁后应可删除会话目录");
+    loop_.quit();
+}
+
+#[test]
+#[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
 fn rtsp_auto_negotiates() {
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
@@ -851,26 +948,8 @@ fn rtsp_udp_mode_explicit() {
     handle.join();
     let _ = std::fs::remove_dir_all(&dir);
     loop_.quit();
-    if ok {
-        eprintln!("PASS: RTSP/UDP 显式模式 → Running");
-    } else {
-        // UDP 在环回/防火墙受限环境可能失败；可诊断失败按计划接受，
-        // 但分类必须明确（TransportNegotiation/RtspSession/RtspTimeout）
-        let classified = matches!(
-            failed,
-            Some(
-                ProductionError::TransportNegotiationFailed(_)
-                    | ProductionError::RtspSession(_)
-                    | ProductionError::RtspTimeout(_)
-                    | ProductionError::PlayNoMedia(_)
-            )
-        );
-        assert!(
-            classified,
-            "UDP 失败但不可诊断（无明确分类）: {failed:?}"
-        );
-        eprintln!("PASS(可诊断失败): RTSP/UDP 显式模式 → {failed:?}");
-    }
+    assert!(ok, "受控环回 UDP 未达 Running: {failed:?}");
+    eprintln!("PASS: RTSP/UDP 显式模式 → Running");
 }
 
 /// H.264+AAC ES 工厂（RTSP ES 直推：两条独立 RTP 流，非 MPEG-TS）。
@@ -988,7 +1067,11 @@ fn run_es_aac_case(case_id: &str, launch: &str, expect_spec: (i32, i32)) {
         _ => false,
     });
     assert!(running, "{case_id}: 未达 Running: {failed:?}");
-    assert_eq!(audio_codec, Some(AudioCodec::Aac), "{case_id}: 描述符音频应为 AAC");
+    assert_eq!(
+        audio_codec,
+        Some(AudioCodec::Aac),
+        "{case_id}: 描述符音频应为 AAC"
+    );
 
     let ready_at = Instant::now() + Duration::from_secs(20);
     while Instant::now() < ready_at && !hls_ready(&dir) {
@@ -1012,8 +1095,8 @@ fn run_es_aac_case(case_id: &str, launch: &str, expect_spec: (i32, i32)) {
     assert!(stopped, "{case_id}: 停止后未收到 Stopped");
 
     let segment = last_segment(&dir).expect("无分片");
-    let (rate, channels) = probe_aac_spec(&segment)
-        .expect("分片内未解析到带 rate/channels 的音频 caps");
+    let (rate, channels) =
+        probe_aac_spec(&segment).expect("分片内未解析到带 rate/channels 的音频 caps");
     assert_eq!((rate, channels), expect_spec, "{case_id}: 输出音频规格不符");
 
     handle.join();
@@ -1060,8 +1143,13 @@ fn rtsp_es_video_sps_gate_mid_join() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut a_running = false;
     wait_events(&a, deadline, |ev| match ev {
-        ProductionEvent::Running => { a_running = true; true }
-        ProductionEvent::Failed(e) => { panic!("会话 A 失败: {e}"); }
+        ProductionEvent::Running => {
+            a_running = true;
+            true
+        }
+        ProductionEvent::Failed(e) => {
+            panic!("会话 A 失败: {e}");
+        }
         _ => false,
     });
     assert!(a_running, "会话 A 未达 Running");
@@ -1082,8 +1170,14 @@ fn rtsp_es_video_sps_gate_mid_join() {
     let mut b_running = false;
     let mut b_failed = None;
     wait_events(&b, deadline, |ev| match ev {
-        ProductionEvent::Running => { b_running = true; true }
-        ProductionEvent::Failed(e) => { b_failed = Some(e.clone()); true }
+        ProductionEvent::Running => {
+            b_running = true;
+            true
+        }
+        ProductionEvent::Failed(e) => {
+            b_failed = Some(e.clone());
+            true
+        }
         _ => false,
     });
     assert!(b_failed.is_none(), "中途加入会话 B 失败: {b_failed:?}");
@@ -1115,7 +1209,7 @@ fn rtsp_es_video_sps_gate_mid_join() {
 
 #[test]
 #[ignore = "需要本机 GStreamer：scripts/run_gated_tests.sh 或 cargo test -- --ignored"]
-fn rtsp_h264_es_reported_unsupported() {
+fn rtsp_video_only_es_missing_streams() {
     init_logging();
     media_core::ensure_gstreamer().expect("gstreamer init");
     let (port, loop_) = spawn_rtsp_server(H264_ES_LAUNCH);
@@ -1147,13 +1241,10 @@ fn rtsp_h264_es_reported_unsupported() {
     // ES 支持扩展后：H264 视频 pad 正常接入（es_video），但音频永不出现 →
     // 超时诊断路径 MissingStreams
     assert!(
-        matches!(
-            e,
-            ProductionError::MissingStreams | ProductionError::UnsupportedVideoCodec(_)
-        ),
+        matches!(e, ProductionError::MissingStreams),
         "错误分类不符: {e}"
     );
-    eprintln!("PASS: 视频-only ES → 明确报缺流/不支持");
+    eprintln!("PASS: 视频-only ES → MissingStreams");
 }
 
 // ==================== 负路径（假服务器） ====================
@@ -1187,7 +1278,10 @@ fn rtsp_connect_refused() {
     let Some(e) = failed else {
         panic!("连接拒绝未报错（45s 超时）");
     };
-    assert!(matches!(e, ProductionError::RtspConnect(_)), "分类不符: {e}");
+    assert!(
+        matches!(e, ProductionError::RtspConnect(_)),
+        "分类不符: {e}"
+    );
     eprintln!("PASS: 连接拒绝 → RtspConnect");
 }
 
@@ -1222,15 +1316,10 @@ fn rtsp_transport_unsupported_udp() {
         panic!("461 未报错（60s 超时；rtspsrc 可能回退 TCP——若如此本用例改用纯 Udp 模式）");
     };
     assert!(
-        matches!(
-            e,
-            ProductionError::TransportNegotiationFailed(_)
-                | ProductionError::RtspSession(_)
-                | ProductionError::RtspConnect(_)
-        ),
+        matches!(e, ProductionError::TransportNegotiationFailed(_)),
         "分类不符: {e}"
     );
-    eprintln!("PASS: Transport 461 → 明确错误");
+    eprintln!("PASS: Transport 461 → TransportNegotiationFailed");
 }
 
 #[test]
@@ -1263,13 +1352,10 @@ fn rtsp_play_no_media_times_out() {
         panic!("PLAY 无媒体未超时退出（60s 超时）");
     };
     assert!(
-        matches!(
-            e,
-            ProductionError::PlayNoMedia(_) | ProductionError::RtspTimeout(_)
-        ),
-        "分类不符: {e}"
+        matches!(e, ProductionError::PlayNoMedia(seconds) if seconds > 0),
+        "分类或超时时长不符: {e}"
     );
-    eprintln!("PASS: PLAY 后无 RTP → 超时退出");
+    eprintln!("PASS: PLAY 后无 RTP → PlayNoMedia");
 }
 
 #[test]
@@ -1327,10 +1413,7 @@ fn scan_segment_video_pes(path: &std::path::Path) -> Vec<(bool, Option<u64>, u8,
     let mut video_pid: Option<usize> = None;
     let mut cur: Option<Vec<u8>> = None;
 
-    fn finalize(
-        cur: Option<Vec<u8>>,
-        out: &mut Vec<(bool, Option<u64>, u8, usize)>,
-    ) {
+    fn finalize(cur: Option<Vec<u8>>, out: &mut Vec<(bool, Option<u64>, u8, usize)>) {
         let Some(c) = cur else { return };
         if c.len() < 14 || c[0..3] != [0, 0, 1] || c[3] != 0xE0 {
             return;
