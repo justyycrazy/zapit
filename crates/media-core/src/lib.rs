@@ -33,7 +33,48 @@ pub use source::{HlsTarget, ProductionEvent, ProductionHandle, start_production}
 pub fn ensure_gstreamer() -> Result<(), ProductionError> {
     ensure_plugin_path();
     gstreamer::init()
-        .map_err(|e| ProductionError::PipelineBuild(format!("GStreamer 初始化失败: {e}")))
+        .map_err(|e| ProductionError::PipelineBuild(format!("GStreamer 初始化失败: {e}")))?;
+    install_diagnostic_log_handler();
+    Ok(())
+}
+
+fn install_diagnostic_log_handler() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    static HANDLER: std::sync::OnceLock<gstreamer::log::DebugLogFunction> =
+        std::sync::OnceLock::new();
+    INIT.call_once(|| {
+        gstreamer::log::remove_default_log_function();
+        let handler = gstreamer::log::add_log_function(
+            |category, level, file, function, line, _object, message| {
+                let message = message
+                    .get()
+                    .map(|text| text.to_string())
+                    .unwrap_or_default();
+                let category = category.name();
+                match level {
+                    gstreamer::DebugLevel::Error => diagnostics::diag_error!(
+                        "[GStreamer/{category}] {file}:{function}:{line} {message}"
+                    ),
+                    gstreamer::DebugLevel::Warning => diagnostics::diag_warn!(
+                        "[GStreamer/{category}] {file}:{function}:{line} {message}"
+                    ),
+                    gstreamer::DebugLevel::Info => diagnostics::diag_info!(
+                        "[GStreamer/{category}] {file}:{function}:{line} {message}"
+                    ),
+                    _ => diagnostics::diag_debug!(
+                        "[GStreamer/{category}] {file}:{function}:{line} {message}"
+                    ),
+                }
+            },
+        );
+        // 日志回调与 GStreamer 全局状态同生命周期，进程退出时统一回收。
+        let _ = HANDLER.set(handler);
+        if diagnostics::enabled()
+            && let Ok(levels) = std::env::var("ZAPIT_GST_DEBUG")
+        {
+            gstreamer::log::set_threshold_from_string(&levels, true);
+        }
+    });
 }
 
 /// 未显式配置插件路径时，探测构建脚本定向复制的 `gstreamer-plugins/` 并

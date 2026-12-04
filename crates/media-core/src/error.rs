@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::util::redact_diagnostic_text;
 
 /// 生产核心错误：保留来源上下文，UI 层负责中文摘要与脱敏。
-#[derive(Debug, Error, PartialEq, Clone)]
+#[derive(Error, PartialEq, Clone)]
 pub enum ProductionError {
     #[error("地址或配置非法: {0}")]
     InvalidConfig(String),
@@ -39,13 +39,13 @@ pub enum ProductionError {
     #[error("不支持的音频编码: {0}")]
     UnsupportedAudioCodec(String),
 
-    #[error("RTSP 连接失败（DNS/TCP）: {0}")]
+    #[error("RTSP 连接失败: {0}")]
     RtspConnect(String),
 
     #[error("认证或授权失败: {0}")]
     AuthFailed(String),
 
-    #[error("RTSP 会话失败（DESCRIBE/SETUP/PLAY）: {0}")]
+    #[error("RTSP 会话失败: {0}")]
     RtspSession(String),
 
     #[error("SDP 不存在或不受支持: {0}")]
@@ -54,7 +54,7 @@ pub enum ProductionError {
     #[error("UDP/TCP Transport 协商失败: {0}")]
     TransportNegotiationFailed(String),
 
-    #[error("RTSP PLAY 成功但无 RTP 数据（{0}s 超时）")]
+    #[error("RTSP 已连接但无媒体数据")]
     PlayNoMedia(u64),
 
     #[error("RTSP Session 超时: {0}")]
@@ -68,6 +68,48 @@ pub enum ProductionError {
 
     #[error("HLS 输出失败: {0}")]
     HlsOutput(String),
+}
+
+impl std::fmt::Debug for ProductionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn string(
+            f: &mut std::fmt::Formatter<'_>,
+            name: &'static str,
+            value: &str,
+        ) -> std::fmt::Result {
+            f.debug_tuple(name)
+                .field(&diagnostics::redact_diagnostic_text(value))
+                .finish()
+        }
+        match self {
+            Self::InvalidConfig(value) => string(f, "InvalidConfig", value),
+            Self::MulticastJoin(value) => string(f, "MulticastJoin", value),
+            Self::UdpBind(value) => string(f, "UdpBind", value),
+            Self::ReceiveTimeout(value) => f.debug_tuple("ReceiveTimeout").field(value).finish(),
+            Self::RtpStructureInvalid(value) => {
+                f.debug_tuple("RtpStructureInvalid").field(value).finish()
+            }
+            Self::TsStructureInvalid(value) => {
+                f.debug_tuple("TsStructureInvalid").field(value).finish()
+            }
+            Self::MissingStreams => f.write_str("MissingStreams"),
+            Self::UnsupportedContainer(value) => string(f, "UnsupportedContainer", value),
+            Self::UnsupportedVideoCodec(value) => string(f, "UnsupportedVideoCodec", value),
+            Self::UnsupportedAudioCodec(value) => string(f, "UnsupportedAudioCodec", value),
+            Self::RtspConnect(value) => string(f, "RtspConnect", value),
+            Self::AuthFailed(value) => string(f, "AuthFailed", value),
+            Self::RtspSession(value) => string(f, "RtspSession", value),
+            Self::SdpUnsupported(value) => string(f, "SdpUnsupported", value),
+            Self::TransportNegotiationFailed(value) => {
+                string(f, "TransportNegotiationFailed", value)
+            }
+            Self::PlayNoMedia(value) => f.debug_tuple("PlayNoMedia").field(value).finish(),
+            Self::RtspTimeout(value) => string(f, "RtspTimeout", value),
+            Self::PipelineBuild(value) => string(f, "PipelineBuild", value),
+            Self::PipelineRuntime(value) => string(f, "PipelineRuntime", value),
+            Self::HlsOutput(value) => string(f, "HlsOutput", value),
+        }
+    }
 }
 
 impl ProductionError {
@@ -108,19 +150,22 @@ impl ProductionError {
 
 impl From<gstreamer::glib::Error> for ProductionError {
     fn from(e: gstreamer::glib::Error) -> Self {
-        ProductionError::PipelineRuntime(format!("{e}"))
+        diagnostics::diag_error!("GStreamer 运行错误: {e}");
+        ProductionError::PipelineRuntime("媒体流错误".into())
     }
 }
 
 impl From<gstreamer::glib::BoolError> for ProductionError {
     fn from(e: gstreamer::glib::BoolError) -> Self {
-        ProductionError::PipelineBuild(format!("{e}"))
+        diagnostics::diag_error!("GStreamer 调用失败: {e}");
+        ProductionError::PipelineBuild("内部错误".into())
     }
 }
 
 impl From<gstreamer::PadLinkError> for ProductionError {
     fn from(e: gstreamer::PadLinkError) -> Self {
-        ProductionError::PipelineBuild(format!("pad 链接失败: {e}"))
+        diagnostics::diag_error!("媒体管线 pad 链接失败: {e}");
+        ProductionError::PipelineBuild("内部错误".into())
     }
 }
 
@@ -141,6 +186,19 @@ mod tests {
             }
             other => panic!("变体类型改变: {other:?}"),
         }
+    }
+
+    #[test]
+    fn debug_redacts_sensitive_payload() {
+        let error = ProductionError::RtspConnect(
+            "rtsp://admin:pw@cam:554/live?token=secret http://example.test/private".into(),
+        );
+        let debug = format!("{error:?}");
+        for secret in ["admin", "pw", "token=secret", "example.test"] {
+            assert!(!debug.contains(secret), "Debug 泄漏 {secret}: {debug}");
+        }
+        assert!(debug.contains("rtsp://cam:554/live"));
+        assert!(debug.contains("<url>"));
     }
 
     #[test]

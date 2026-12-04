@@ -92,7 +92,7 @@ impl HlsSession {
         if let Err(e) = std::fs::remove_dir_all(&self.dir)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!("会话目录清理失败 (dir 已省略): {e}");
+            diagnostics::diag_warn!("会话目录清理失败: {e}");
         }
     }
 }

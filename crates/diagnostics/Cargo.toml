@@ -1,0 +1,10 @@
+[package]
+name = "diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zapit 内部诊断开关、日志与敏感信息脱敏"
+
+[dependencies]
+tracing.workspace = true

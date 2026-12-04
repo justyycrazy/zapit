@@ -77,9 +77,13 @@ licenses\
 
 ## 6. 安全与日志
 
-- [ ] RTSP token 型 URL 的展示为脱敏文本（UI 状态栏/错误信息不含完整 token）
-- [ ] tracing 滚动日志（`%LOCALAPPDATA%\Zapit\logs\zapit.log.<日期>`）、
-      stdout 重定向采集的 libmpv 日志与 panic 日志均不出现完整凭据/token
+- [ ] UI 状态栏、错误信息与重连提示不含完整 URL、凭据/token、RTSP host/path 或
+      HLS/mpv/GStreamer/管线内部术语；默认 release 不显示 HLS 调试入口
+- [ ] 分别以默认模式和 `ZAPIT_DIAGNOSTICS=1` 运行，用虚构敏感标记覆盖成功及失败
+      路径；tracing 滚动日志（`%LOCALAPPDATA%\Zapit\logs\zapit.log.<日期>`）、
+      重定向 stdout/stderr 与 panic 日志均不出现敏感标记、完整 URL、HLS UUID
+      或私人路径。默认 panic 日志不含 backtrace，诊断日志仍有可用脱敏上下文
+- [ ] 本机 HLS 成功及错误响应均为 `Server: zapit`，不含 `tiny-http` 或 `Rust`
 - [ ] 防火墙首次弹窗：仅允许本机回环监听即可运行（127.0.0.1 随机端口）
 
 ## 7. 许可证核对（若对外分发）

@@ -737,6 +737,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
+name = "diagnostics"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1734,16 +1741,19 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 name = "hls-player"
 version = "0.1.0"
 dependencies = [
+ "diagnostics",
  "glow",
  "libmpv2",
  "libmpv2-sys",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
 name = "hls-runtime"
 version = "0.1.0"
 dependencies = [
+ "diagnostics",
  "thiserror 2.0.21",
  "tiny_http",
  "tracing",
@@ -2113,6 +2123,7 @@ name = "media-core"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "diagnostics",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-rtsp",
@@ -4120,6 +4131,7 @@ dependencies = [
 name = "windows-egui"
 version = "0.1.0"
 dependencies = [
+ "diagnostics",
  "eframe",
  "egui",
  "egui_glow",

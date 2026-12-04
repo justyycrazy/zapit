@@ -54,9 +54,10 @@ impl RtpConnector {
         &mut self,
         events: &Sender<ProductionEvent>,
     ) -> Result<ConnectorResult, ProductionError> {
-        events
-            .send(ProductionEvent::WaitingForMedia)
-            .map_err(|_| ProductionError::PipelineRuntime("事件通道关闭".into()))?;
+        events.send(ProductionEvent::WaitingForMedia).map_err(|_| {
+            diagnostics::diag_error!("RTP 事件通道关闭");
+            ProductionError::PipelineRuntime("内部错误".into())
+        })?;
 
         let mut first_at: Option<Instant> = None;
         let mut buf = [0u8; 65536];
@@ -113,7 +114,7 @@ impl RtpConnector {
                 }
                 Err(e) => {
                     // WSAECONNRESET 等网络错误：单播对端不可达时可能发生，忽略继续
-                    tracing::debug!("UDP recv 错误（忽略）: {e}");
+                    diagnostics::diag_debug!("UDP recv 错误（忽略）: {e}");
                 }
             }
         }
@@ -151,7 +152,7 @@ impl RtpConnector {
                     idle()?;
                 }
                 Err(e) => {
-                    tracing::debug!("UDP recv 错误（忽略）: {e}");
+                    diagnostics::diag_debug!("UDP recv 错误（忽略）: {e}");
                     idle()?;
                 }
             }
@@ -234,7 +235,7 @@ fn join_multicast(socket: &UdpSocket, cfg: &RtpSourceConfig) -> Result<(), Produ
         .map_err(|e| ProductionError::MulticastJoin(format!("{e}")))?;
     // 本机回环接收（模拟源同机发送时必需）
     let _ = socket.set_multicast_loop_v4(true);
-    tracing::info!(
+    diagnostics::diag_info!(
         "已加入组播 {group}:{port}（接口 {iface}）",
         port = cfg.addr.port()
     );

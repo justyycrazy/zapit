@@ -80,7 +80,7 @@ fn sink_to_fakesink(pad_sinks: &Mutex<Vec<gst::Element>>, pad: &gst::Pad, caps_n
     if let Some(sink) = sinks.pop() {
         let sink_pad = sink.static_pad("sink").expect("fakesink sink pad");
         if pad.link(&sink_pad).is_ok() {
-            tracing::debug!("RTSP pad 已兜底到 fakesink: {caps_name}");
+            diagnostics::diag_debug!("RTSP pad 已兜底到 fakesink: {caps_name}");
         }
         sinks.push(sink); // 归还复用
     }
@@ -164,7 +164,8 @@ impl NormalizedPipeline {
                         &"application/x-rtp,media=(string)video,encoding-name=(string)MP2T-ES,clock-rate=(int)90000,payload=(int)33"
                             .parse::<gst::Caps>()
                             .map_err(|e| {
-                                ProductionError::PipelineBuild(format!("caps 解析失败: {e}"))
+                                diagnostics::diag_error!("RTP appsrc caps 解析失败: {e}");
+                                ProductionError::PipelineBuild("内部错误".into())
                             })?,
                     )
                     .is_live(true)
@@ -310,10 +311,12 @@ impl NormalizedPipeline {
 
         // hlssink2 request pad：video（H.264 直拷）与 audio（AAC）
         let hls_video_pad = hls.request_pad_simple("video").ok_or_else(|| {
-            ProductionError::PipelineBuild("hlssink2 无 video request pad".into())
+            diagnostics::diag_error!("hlssink2 缺少 video request pad");
+            ProductionError::PipelineBuild("内部错误".into())
         })?;
         let hls_audio_pad = hls.request_pad_simple("audio").ok_or_else(|| {
-            ProductionError::PipelineBuild("hlssink2 无 audio request pad".into())
+            diagnostics::diag_error!("hlssink2 缺少 audio request pad");
+            ProductionError::PipelineBuild("内部错误".into())
         })?;
         h264parse
             .static_pad("src")
@@ -590,7 +593,7 @@ impl NormalizedPipeline {
                     .as_ref()
                     .and_then(|s| s.get::<String>("encoding-name").ok())
                     .unwrap_or_default();
-                tracing::info!("RTSP pad: {caps_name} (encoding={encoding})");
+                diagnostics::diag_info!("RTSP pad: {caps_name} (encoding={encoding})");
 
                 if caps_name == "application/x-rtp" {
                     let activity = Arc::clone(&activity_cb);
@@ -615,14 +618,14 @@ impl NormalizedPipeline {
                     "MPEG4-GENERIC" => ("rtpmp4gdepay", "es-audio"),
                     other => {
                         if other.starts_with("H26") {
-                            state.error = Some(ProductionError::UnsupportedVideoCodec(format!(
-                                "{} (RTSP 直推 elementary stream)",
-                                describe_codec_name(&format!("video/x-{}", other.to_lowercase()))
-                            )));
+                            state.error = Some(ProductionError::UnsupportedVideoCodec(
+                                describe_codec_name(&format!("video/x-{}", other.to_lowercase())),
+                            ));
                         } else {
-                            state.error = Some(ProductionError::UnsupportedContainer(format!(
-                                "RTP 负载 encoding-name={other}"
-                            )));
+                            diagnostics::diag_error!("不支持的 RTP 负载: encoding-name={other}");
+                            state.error = Some(ProductionError::UnsupportedContainer(
+                                "RTP 负载类型不受支持".into(),
+                            ));
                         }
                         sink_to_fakesink(&pad_sinks, pad, &caps_name);
                         return;
@@ -632,9 +635,8 @@ impl NormalizedPipeline {
                 let depay = match gst::ElementFactory::make(factory).build() {
                     Ok(d) => d,
                     Err(e) => {
-                        state.error = Some(ProductionError::PipelineBuild(format!(
-                            "创建 {factory} 失败: {e}"
-                        )));
+                        diagnostics::diag_error!("创建 RTSP depay 元素 {factory} 失败: {e}");
+                        state.error = Some(ProductionError::PipelineBuild("媒体组件缺失".into()));
                         sink_to_fakesink(&pad_sinks, pad, &caps_name);
                         return;
                     }
@@ -643,9 +645,8 @@ impl NormalizedPipeline {
                     return;
                 };
                 if let Err(e) = pipeline.add(&depay) {
-                    state.error = Some(ProductionError::PipelineBuild(format!(
-                        "添加 {factory} 失败: {e}"
-                    )));
+                    diagnostics::diag_error!("添加 depay 元素 {factory} 失败: {e}");
+                    state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
                     sink_to_fakesink(&pad_sinks, pad, &caps_name);
                     return;
                 }
@@ -669,7 +670,7 @@ impl NormalizedPipeline {
                                 return gstreamer::PadProbeReturn::Drop;
                             }
                             st.ts_video_sps_seen = true;
-                            tracing::info!("ES 视频 SPS 门控放行: 首个含 SPS 的 NAL");
+                            diagnostics::diag_info!("ES 视频 SPS 门控放行: 首个含 SPS 的 NAL");
                         }
                         gstreamer::PadProbeReturn::Ok
                     });
@@ -686,30 +687,28 @@ impl NormalizedPipeline {
                         _ => false,
                     };
                 if !linked {
-                    state.error = Some(ProductionError::PipelineBuild(format!(
-                        "链接 RTSP RTP pad → {factory}（{branch} 分支）失败"
-                    )));
+                    diagnostics::diag_error!("链接 RTSP RTP pad → {factory}（{branch} 分支）失败");
+                    state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
                     sink_to_fakesink(&pad_sinks, pad, &caps_name);
                     return;
                 }
                 // 元素已加入 PLAYING 管线：状态需同步
                 if let Err(e) = depay.sync_state_with_parent() {
-                    state.error = Some(ProductionError::PipelineBuild(format!(
-                        "depay 状态同步失败: {e}"
-                    )));
+                    diagnostics::diag_error!("depay 状态同步失败: {e}");
+                    state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
                     sink_to_fakesink(&pad_sinks, pad, &caps_name);
                     return;
                 }
 
                 match branch {
-                    "ts" => tracing::info!("RTSP 流确认: MPEG-TS over RTP ({encoding})"),
+                    "ts" => diagnostics::diag_info!("RTSP 流确认: MPEG-TS over RTP ({encoding})"),
                     "es-video" => {
                         state.es_video_linked = true;
-                        tracing::info!("视频流确认: H.264 ES (rtph264depay)");
+                        diagnostics::diag_info!("视频流确认: H.264 ES (rtph264depay)");
                     }
                     "es-audio" => {
                         state.es_audio_linked = true;
-                        tracing::info!("音频流确认: AAC ES (rtpmp4gdepay)");
+                        diagnostics::diag_info!("音频流确认: AAC ES (rtpmp4gdepay)");
                     }
                     _ => {}
                 }
@@ -740,7 +739,10 @@ impl NormalizedPipeline {
                 // 编码验证：视频要求 H.264；音频编码由 caps 现场确认
                 if caps_name == "video/x-h264" {
                     if descriptor_cb.video != VideoCodec::H264 {
-                        state.error = Some(ProductionError::UnsupportedVideoCodec(caps_name));
+                        diagnostics::diag_error!("视频编码不一致: caps={caps_name}");
+                        state.error = Some(ProductionError::UnsupportedVideoCodec(
+                            describe_codec_name(&caps_name),
+                        ));
                         return;
                     }
                     if !state.ts_video_linked {
@@ -762,34 +764,35 @@ impl NormalizedPipeline {
                                     return gstreamer::PadProbeReturn::Drop;
                                 }
                                 st.ts_video_sps_seen = true;
-                                tracing::info!("视频 SPS 门控放行: 首个含 SPS 的 AU");
+                                diagnostics::diag_info!("视频 SPS 门控放行: 首个含 SPS 的 AU");
                             }
                             gstreamer::PadProbeReturn::Ok
                         });
                         if let Err(e) = pad.link(&video_sink_pad) {
-                            state.error = Some(ProductionError::PipelineBuild(format!(
-                                "链接视频 pad 失败: {e}"
-                            )));
+                            diagnostics::diag_error!("链接视频 pad 失败: {e}");
+                            state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
                             return;
                         }
                         state.ts_video_linked = true;
-                        tracing::info!("视频流确认: H.264 ({caps_struct})");
+                        diagnostics::diag_info!("视频流确认: H.264 ({caps_struct})");
                     }
                 } else if caps_name == "audio/mpeg" {
                     let structure: gst::Structure = match caps_struct.parse() {
                         Ok(s) => s,
                         Err(e) => {
-                            state.error = Some(ProductionError::PipelineBuild(format!(
-                                "caps 解析失败: {e}"
-                            )));
+                            diagnostics::diag_error!("音频 caps 解析失败: {e}");
+                            state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
                             return;
                         }
                     };
                     let mpegversion = structure.get::<i32>("mpegversion").unwrap_or(1);
                     if mpegversion != 1 && mpegversion != 4 {
-                        state.error = Some(ProductionError::UnsupportedAudioCodec(format!(
-                            "audio/mpeg mpegversion={mpegversion}"
-                        )));
+                        diagnostics::diag_error!(
+                            "不支持的音频编码: audio/mpeg mpegversion={mpegversion}"
+                        );
+                        state.error = Some(ProductionError::UnsupportedAudioCodec(
+                            describe_codec_name(&caps_name),
+                        ));
                         return;
                     }
                     // 音频编码由 caps 最终确认（描述符 hint 不再先行门控）：
@@ -802,14 +805,13 @@ impl NormalizedPipeline {
                             (aac_ts_sink_pad.clone(), AudioCodec::Aac, "AAC")
                         };
                         if let Err(e) = pad.link(&dst_pad) {
-                            state.error = Some(ProductionError::PipelineBuild(format!(
-                                "链接音频 pad 失败: {e}"
-                            )));
+                            diagnostics::diag_error!("链接音频 pad 失败: {e}");
+                            state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
                             return;
                         }
                         state.ts_audio_linked = true;
                         state.ts_audio_codec = Some(codec);
-                        tracing::info!("音频流确认: {codec_name} ({caps_struct})");
+                        diagnostics::diag_info!("音频流确认: {codec_name} ({caps_struct})");
                     }
                 } else if caps_name.starts_with("video/x-") {
                     state.error = Some(ProductionError::UnsupportedVideoCodec(
@@ -821,7 +823,7 @@ impl NormalizedPipeline {
                     ));
                 } else {
                     // 私有数据 pad（如 KLV）等：忽略，不影响音视频判定
-                    tracing::debug!("忽略非音视频 pad: {caps_name}");
+                    diagnostics::diag_debug!("忽略非音视频 pad: {caps_name}");
                 }
             });
         }
@@ -841,9 +843,10 @@ impl NormalizedPipeline {
     /// 动态 pad（tsdemux）未链接前管线会停在 PAUSED 等 preroll；
     /// 调用方随后推流 → pad 链接 → 数据流动 → `is_playing()` 变为 true。
     pub fn prepare(&self) -> Result<(), ProductionError> {
-        self.pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| ProductionError::PipelineBuild(format!("进入 PLAYING 失败: {e}")))?;
+        self.pipeline.set_state(gst::State::Playing).map_err(|e| {
+            diagnostics::diag_error!("媒体管线进入 PLAYING 失败: {e}");
+            ProductionError::PipelineBuild("媒体流启动失败".into())
+        })?;
         Ok(())
     }
 
@@ -869,7 +872,8 @@ impl NormalizedPipeline {
             return Err(e.clone());
         }
         state.completed_shape().ok_or_else(|| {
-            ProductionError::PipelineRuntime("链接完成后形态缺失（内部一致性）".into())
+            diagnostics::diag_error!("链接完成后媒体形态缺失");
+            ProductionError::PipelineRuntime("内部错误".into())
         })
     }
 
@@ -893,15 +897,14 @@ impl NormalizedPipeline {
     /// PTS 由 appsrc 的 do-timestamp 在推入时打（is-live 模式）。
     pub fn push_packet(&self, data: &[u8]) -> Result<(), ProductionError> {
         let Some(appsrc) = &self.appsrc else {
-            return Err(ProductionError::PipelineRuntime(
-                "RTSP 路径不支持 appsrc 推送".into(),
-            ));
+            diagnostics::diag_error!("RTP 路径推送时 appsrc 缺失");
+            return Err(ProductionError::PipelineRuntime("内部错误".into()));
         };
         let buf = gst::Buffer::from_slice(data.to_vec());
-        appsrc
-            .push_buffer(buf)
-            .map(|_| ())
-            .map_err(|e| ProductionError::PipelineRuntime(format!("appsrc 推送失败: {e}")))
+        appsrc.push_buffer(buf).map(|_| ()).map_err(|e| {
+            diagnostics::diag_error!("appsrc 推送失败: {e}");
+            ProductionError::PipelineRuntime("媒体流中断".into())
+        })
     }
 
     pub fn media_idle(&self) -> Duration {
@@ -950,9 +953,14 @@ impl NormalizedPipeline {
                     // 后果仅是旧分片残留（m3u8 已不引用），对播放无影响——
                     // 降级为告警、会话继续；其余总线错误仍致命
                     if is_fragment_delete_failure(&text) {
-                        tracing::warn!("hlssink2 旧分片删除失败（降级，会话继续）");
+                        diagnostics::diag_warn!("hlssink2 旧分片删除失败（降级，会话继续）");
                         continue;
                     }
+                    // 原始错误文本（含 GStreamer 调试信息）只进日志，不进用户可见错误
+                    diagnostics::diag_error!(
+                        "GStreamer 总线错误: {}",
+                        crate::util::redact_diagnostic_text(&text)
+                    );
                     if let Some((streams_established, media_timeout)) = rtsp {
                         let domain = error.domain();
                         let domain_name = domain.as_str().to_string();
@@ -964,16 +972,19 @@ impl NormalizedPipeline {
                             media_timeout,
                         ));
                     }
-                    return Err(ProductionError::PipelineRuntime(text));
+                    if text.contains("Failed to write fragment") {
+                        return Err(ProductionError::HlsOutput("本地分片写入失败".into()));
+                    }
+                    return Err(ProductionError::PipelineRuntime("媒体流错误".into()));
                 }
                 MessageView::Eos(..) => {
                     if rtsp.is_some() {
-                        return Err(ProductionError::RtspSession("EOS".into()));
+                        return Err(ProductionError::RtspSession("媒体流已结束".into()));
                     }
-                    return Err(ProductionError::PipelineRuntime("EOS".into()));
+                    return Err(ProductionError::PipelineRuntime("媒体流已结束".into()));
                 }
                 MessageView::Warning(w) => {
-                    tracing::warn!(
+                    diagnostics::diag_warn!(
                         "GStreamer 警告: {}",
                         crate::util::redact_diagnostic_text(&w.to_string())
                     );
@@ -1058,14 +1069,13 @@ fn install_aac_branch_decision(
             pad.link(&transcode_sink_pad).map(|_| ())
         };
         match result {
-            Ok(()) => tracing::info!(
+            Ok(()) => diagnostics::diag_info!(
                 "{label} 分支决策: {} ({caps})",
                 if conforming { "直通" } else { "转码归一" }
             ),
             Err(e) => {
-                state.error = Some(ProductionError::PipelineBuild(format!(
-                    "{label} 分支链接失败: {e:?}"
-                )));
+                diagnostics::diag_error!("{label} 分支链接失败: {e:?}");
+                state.error = Some(ProductionError::PipelineBuild("内部错误".into()));
             }
         }
     });
@@ -1132,9 +1142,10 @@ fn video_pts_normalized(pts: Option<u64>, dts: Option<u64>, delta: &mut i64) -> 
 }
 
 fn make_element(name: &str) -> Result<gst::Element, ProductionError> {
-    gst::ElementFactory::make(name)
-        .build()
-        .map_err(|e| ProductionError::PipelineBuild(format!("创建元素 {name} 失败: {e}")))
+    gst::ElementFactory::make(name).build().map_err(|e| {
+        diagnostics::diag_error!("创建 GStreamer 元素 {name} 失败: {e}");
+        ProductionError::PipelineBuild("媒体组件缺失".into())
+    })
 }
 
 /// before-send 回调：请求 URI 缺 query 时重写为
@@ -1167,7 +1178,7 @@ fn rewrite_request_uri(
     if uri_str.contains('?') {
         return true; // 已带 query（DESCRIBE/PLAY/keepalive）——放行
     }
-    tracing::debug!(
+    diagnostics::diag_debug!(
         "RTSP 请求缺 query，重写 URI: {}",
         crate::util::sanitize_rtsp_url(&uri_str)
     );
@@ -1218,7 +1229,7 @@ fn rewrite_request_uri(
             gstreamer_rtsp::glib::ffi::g_free(old as *mut std::ffi::c_void);
         }
     }
-    tracing::debug!("RTSP URI 重写完成（新值已省略 query 内容）");
+    diagnostics::diag_debug!("RTSP URI 重写完成");
     true
 }
 
@@ -1242,9 +1253,7 @@ pub(crate) fn ensure_output_paths(target: &HlsTarget) -> Result<(), ProductionEr
         .parent()
         .ok_or_else(|| ProductionError::HlsOutput("播放列表路径无父目录".into()))?;
     if !Path::new(dir).is_dir() {
-        return Err(ProductionError::HlsOutput(
-            "会话目录不存在（已省略具体路径）".into(),
-        ));
+        return Err(ProductionError::HlsOutput("会话目录不存在".into()));
     }
     Ok(())
 }

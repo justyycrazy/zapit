@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/diagnostics",
     "crates/media-core",
     "crates/hls-runtime",
     "crates/hls-player",

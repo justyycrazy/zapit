@@ -32,8 +32,25 @@ pub type GlGetProc = fn(user_ctx: *mut c_void, name: &str) -> *mut c_void;
 /// `hwdec-current` 属性的观察 id。
 const HWDEC_OBSERVE_ID: u64 = 1;
 
+/// libmpv 初始化失败：原始错误仅进入显式诊断通道。
+fn mpv_init_err(e: libmpv2::Error) -> PlayerError {
+    diagnostics::diag_error!("libmpv 初始化失败: {e}");
+    PlayerError::MpvInit(e.to_string())
+}
+
+fn request_log_messages(mpv: &Mpv, min_level: &std::ffi::CStr) -> Result<(), PlayerError> {
+    // SAFETY：mpv 实例存活，min_level 为静态 NUL 结尾字符串；调用与实例均位于 UI 线程。
+    let result =
+        unsafe { libmpv2_sys::mpv_request_log_messages(mpv.ctx.as_ptr(), min_level.as_ptr()) };
+    if result >= 0 {
+        Ok(())
+    } else {
+        Err(mpv_init_err(libmpv2::Error::Raw(result)))
+    }
+}
+
 /// UI → 播放器命令。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PlayerCommand {
     /// 加载 HLS URL（替换当前播放）。
     Load { url: String },
@@ -45,8 +62,19 @@ pub enum PlayerCommand {
     HwDec(bool),
 }
 
+impl std::fmt::Debug for PlayerCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load { .. } => f.debug_struct("Load").field("url", &"<redacted>").finish(),
+            Self::Stop => f.write_str("Stop"),
+            Self::Pause(value) => f.debug_tuple("Pause").field(value).finish(),
+            Self::HwDec(value) => f.debug_tuple("HwDec").field(value).finish(),
+        }
+    }
+}
+
 /// 播放器 → UI 事件。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PlayerEvent {
     /// 文件已加载（开始解码输出）。
     Started,
@@ -56,6 +84,23 @@ pub enum PlayerEvent {
     Error(String),
     /// 实际解码回退到软件（hwdec-current 变为 "no"）。
     SoftwareDecodeFallback(String),
+}
+
+impl std::fmt::Debug for PlayerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started => f.write_str("Started"),
+            Self::Ended => f.write_str("Ended"),
+            Self::Error(message) => f
+                .debug_tuple("Error")
+                .field(&diagnostics::redact_diagnostic_text(message))
+                .finish(),
+            Self::SoftwareDecodeFallback(value) => f
+                .debug_tuple("SoftwareDecodeFallback")
+                .field(&diagnostics::redact_diagnostic_text(value))
+                .finish(),
+        }
+    }
 }
 
 /// 媒体信息快照（诊断用）。
@@ -97,12 +142,9 @@ impl MpvPlayer {
             init.set_property("load-scripts", false)?;
             // 嵌入渲染模式：视频输出交给 render API，而不是自建窗口
             init.set_property("vo", "libmpv")?;
-            // mpv 内部日志走进程 stderr（terminal=true）。demux/lavf 用于诊断
-            // HLS 分段、时间戳与丢包问题；ao/vo 用于诊断输出问题。
-            // debug 构档打开逐包细节（排查分段/时间戳问题用）；
-            // release 构档收敛为 info，避免日志噪声。
+            // mpv 不直写终端；日志经事件订阅后进入受控诊断通道。
             // （注意：msg-level 只能设置一次——第二次 set 会整体覆盖第一组）
-            init.set_property("terminal", true)?;
+            init.set_property("terminal", false)?;
             let msg_level = if cfg!(debug_assertions) {
                 "all=info,cplayer=info,demux=debug,lavf=info,ao=debug,vo=debug"
             } else {
@@ -111,19 +153,25 @@ impl MpvPlayer {
             init.set_property("msg-level", msg_level)?;
             Ok(())
         })
-        .map_err(|e| PlayerError::MpvInit(e.to_string()))?;
+        .map_err(mpv_init_err)?;
+
+        let log_level = if diagnostics::enabled() {
+            c"terminal-default"
+        } else {
+            c"no"
+        };
+        request_log_messages(&mpv, log_level)?;
 
         mpv.set_property("hwdec", "auto-safe")
-            .map_err(|e| PlayerError::MpvInit(e.to_string()))?;
-        mpv.set_property("keep-open", "no")
-            .map_err(|e| PlayerError::MpvInit(e.to_string()))?;
+            .map_err(mpv_init_err)?;
+        mpv.set_property("keep-open", "no").map_err(mpv_init_err)?;
         // 嵌入模式：不接管用户输入与屏上控制
         let _ = mpv.set_property("input-default-bindings", false);
         let _ = mpv.set_property("input-vo-keyboard", false);
         let _ = mpv.set_property("osc", false);
 
         mpv.observe_property("hwdec-current", Format::String, HWDEC_OBSERVE_ID)
-            .map_err(|e| PlayerError::MpvInit(e.to_string()))?;
+            .map_err(mpv_init_err)?;
         mpv.set_wakeup_callback(move || waker());
 
         Ok(Self {
@@ -147,7 +195,8 @@ impl MpvPlayer {
             return Ok(());
         }
         let Some(mpv) = self.mpv.as_deref() else {
-            return Err(PlayerError::MpvInit("mpv 已销毁".into()));
+            diagnostics::diag_error!("init_gl 调用时 mpv 已销毁");
+            return Err(PlayerError::MpvInit("内部错误".into()));
         };
         let ctx = mpv
             .create_render_context([
@@ -158,9 +207,10 @@ impl MpvPlayer {
                 }),
             ])
             .map_err(|e| {
-                let msg = format!("{e}");
-                self.render_error = Some(msg.clone());
-                PlayerError::RenderInit(msg)
+                diagnostics::diag_error!("mpv 渲染上下文创建失败: {e}");
+                // 用户文案为固定摘要；原始文本经上方日志与 RenderInit 载荷保留
+                self.render_error = Some("视频渲染初始化失败".into());
+                PlayerError::RenderInit(format!("{e}"))
             })?;
         // SAFETY：见结构体文档（自引用不变式 1–4）。
         let mut ctx: RenderContext<'static> = unsafe { std::mem::transmute(ctx) };
@@ -201,12 +251,15 @@ impl MpvPlayer {
     /// mpv 的 loadfile/stop 本身非阻塞，不会长时间卡 UI）。
     pub fn submit(&mut self, cmd: PlayerCommand) -> Result<(), PlayerError> {
         let Some(mpv) = self.mpv.as_deref() else {
-            return Err(PlayerError::Runtime("播放器未初始化".into()));
+            diagnostics::diag_error!("播放器命令提交时 mpv 未初始化");
+            return Err(PlayerError::Runtime("内部错误".into()));
         };
         match cmd {
             PlayerCommand::Load { url } => {
-                mpv.command("loadfile", &[url.as_str()])
-                    .map_err(|source| PlayerError::Load { source })?;
+                mpv.command("loadfile", &[url.as_str()]).map_err(|source| {
+                    diagnostics::diag_error!("加载播放源失败: {source}");
+                    PlayerError::Load { source }
+                })?;
                 mpv.set_property("pause", false)?;
             }
             PlayerCommand::Stop => {
@@ -233,14 +286,23 @@ impl MpvPlayer {
                 Ok(Event::FileLoaded) => out.push(PlayerEvent::Started),
                 Ok(Event::EndFile(reason)) => {
                     if reason == libmpv2_sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR {
-                        out.push(PlayerEvent::Error(
-                            "mpv 播放中断（EndFile reason=error）".into(),
-                        ));
+                        out.push(PlayerEvent::Error("播放中断".into()));
                     } else {
                         out.push(PlayerEvent::Ended);
                     }
                 }
                 Ok(Event::Shutdown) => out.push(PlayerEvent::Ended),
+                Ok(Event::LogMessage {
+                    prefix,
+                    level,
+                    text,
+                    ..
+                }) => match level {
+                    "fatal" | "error" => diagnostics::diag_error!("[mpv/{prefix}] {text}"),
+                    "warn" => diagnostics::diag_warn!("[mpv/{prefix}] {text}"),
+                    "info" => diagnostics::diag_info!("[mpv/{prefix}] {text}"),
+                    _ => diagnostics::diag_debug!("[mpv/{prefix}] {text}"),
+                },
                 Ok(Event::PropertyChange {
                     name: "hwdec-current",
                     change,
@@ -253,7 +315,10 @@ impl MpvPlayer {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => out.push(PlayerEvent::Error(e.to_string())),
+                Err(e) => {
+                    diagnostics::diag_error!("mpv 事件错误: {e}");
+                    out.push(PlayerEvent::Error("播放中断".into()))
+                }
             }
         }
         out
@@ -346,4 +411,31 @@ impl MpvPlayer {
 /// `(GlGetProc, user_ctx)` 二元组并转发。
 fn gl_get_proc_trampoline(ctx: &(GlGetProc, *mut c_void), name: &str) -> *mut c_void {
     (ctx.0)(ctx.1, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_command_debug_redacts_url() {
+        let command = PlayerCommand::Load {
+            url: "http://user:pass@example.test/live.m3u8?token=secret".into(),
+        };
+        let debug = format!("{command:?}");
+        for secret in ["user", "pass", "example.test", "token", "secret"] {
+            assert!(!debug.contains(secret), "Debug 泄漏 {secret}: {debug}");
+        }
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn player_error_debug_redacts_payload() {
+        let error =
+            PlayerError::MpvInit("http://user:pass@example.test/live.m3u8?token=secret".into());
+        let debug = format!("{error:?}");
+        for secret in ["user", "pass", "example.test", "secret"] {
+            assert!(!debug.contains(secret), "Debug 泄漏 {secret}: {debug}");
+        }
+    }
 }

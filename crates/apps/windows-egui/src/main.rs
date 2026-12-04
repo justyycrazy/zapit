@@ -36,7 +36,23 @@ fn panic_log_path() -> Option<std::path::PathBuf> {
     Some(log_dir()?.join("zapit-panic.log"))
 }
 
-fn main() -> eframe::Result<()> {
+fn panic_message(timestamp: &str, info: &str, backtrace: &str, detailed: bool) -> String {
+    if detailed {
+        let info = diagnostics::redact_diagnostic_text(info);
+        let backtrace = diagnostics::redact_diagnostic_text(backtrace);
+        format!("[{timestamp}] panic: {info}\nbacktrace:\n{backtrace}\n")
+    } else {
+        format!("[{timestamp}] 应用程序发生未处理错误。\n")
+    }
+}
+
+fn main() {
+    let diagnostics_enabled = diagnostics::init_from_env();
+    // SAFETY：进程启动早期、未创建任何线程前设置；原生详细级别在日志回调安装后
+    // 再由 ZAPIT_GST_DEBUG 控制，避免初始化早期输出绕过脱敏。
+    unsafe {
+        std::env::set_var("GST_DEBUG", "0");
+    }
     // 开发运行时：build.rs 已把 GStreamer 插件复制到 exe 旁 gstreamer-plugins/。
     // 双击启动时无系统 PATH，需在 GStreamer 初始化前设置插件搜索路径。
     // SAFETY：进程启动早期、未创建任何线程前调用；单次设置不覆盖已有值时安全。
@@ -55,26 +71,44 @@ fn main() -> eframe::Result<()> {
     let file_appender = tracing_appender::rolling::daily(log_dir, "zapit.log");
     let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
     let _log_guard = log_guard;
-    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
+    let filter = if diagnostics_enabled {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("info,zapit=debug,zapit::diagnostics=debug")
+        })
+    } else {
+        tracing_subscriber::EnvFilter::new("off,zapit=info,windows_egui=info")
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zapit=debug")),
-        )
-        .with_target(true)
-        .with_writer(std::io::stdout.and(file_writer))
+        .with_env_filter(filter)
+        .with_target(diagnostics_enabled)
+        .with_writer(move || {
+            diagnostics::RedactingWriter::new(tracing_subscriber::fmt::writer::Tee::new(
+                std::io::stdout(),
+                file_writer.clone(),
+            ))
+        })
         .init();
 
     // panic 兜底落盘：偶发的进程无声退出（无 tracing 日志）需要现场证据。
     // tracing 订阅可能因 flush 时机丢失最后一条，这里直接追加写入文件
     // （落点见 `panic_log_path`）。
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!(
-            "[{}] panic: {info}\nbacktrace:\n{:?}\n",
-            panic_timestamp(),
-            std::backtrace::Backtrace::force_capture()
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = if diagnostics_enabled {
+            format!("{:?}", std::backtrace::Backtrace::force_capture())
+        } else {
+            String::new()
+        };
+        let msg = panic_message(
+            &panic_timestamp(),
+            &info.to_string(),
+            &backtrace,
+            diagnostics_enabled,
         );
-        tracing::error!("{msg}");
+        if diagnostics_enabled {
+            diagnostics::diag_error!("{msg}");
+        } else {
+            tracing::error!("应用程序发生未处理错误");
+        }
         if let Some(path) = panic_log_path()
             && let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -95,9 +129,44 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    if let Err(error) = eframe::run_native(
         "Zapit",
         native_options,
         Box::new(|cc| Ok(Box::new(app::ZapitApp::new(cc)))),
-    )
+    ) {
+        if diagnostics_enabled {
+            diagnostics::diag_error!("界面运行失败: {error:?}");
+        } else {
+            tracing::error!("界面运行失败");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_panic_message_omits_payload_and_backtrace() {
+        let message = panic_message("epoch=1.000", "secret payload", "secret backtrace", false);
+        assert!(!message.contains("secret"));
+        assert!(!message.contains("backtrace"));
+        assert!(message.contains("未处理错误"));
+    }
+
+    #[test]
+    fn detailed_panic_message_retains_context_after_redaction() {
+        let message = panic_message(
+            "epoch=1.000",
+            "failed http://user:pass@example.test/x?token=secret",
+            r"C:\Users\name\private\file.ts",
+            true,
+        );
+        for secret in ["user", "pass", "example.test", "secret", "name"] {
+            assert!(!message.contains(secret), "脱敏残留 {secret}: {message}");
+        }
+        assert!(message.contains("backtrace:"));
+        assert!(message.contains("<url>"));
+        assert!(message.contains("<path>"));
+    }
 }

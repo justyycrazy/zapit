@@ -72,7 +72,7 @@ impl HlsRuntime {
             .name("hls-sweep".into())
             .spawn(move || sweep_stale_sessions_logged(&temp_root, STALE_SESSION_GRACE))
         {
-            tracing::warn!("遗留会话目录清理线程启动失败: {e}");
+            diagnostics::diag_warn!("遗留会话目录清理线程启动失败: {e}");
         }
 
         Ok(Self { inner })
@@ -132,7 +132,7 @@ impl HlsRuntime {
             match std::fs::remove_dir_all(&entry.dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!("停机会话目录清理失败 (dir 已省略): {e}"),
+                Err(e) => diagnostics::diag_warn!("停机会话目录清理失败: {e}"),
             }
         }
     }
@@ -148,10 +148,10 @@ impl Drop for HlsRuntime {
 fn sweep_stale_sessions_logged(root: &Path, min_age: Duration) {
     let (removed, failed) = sweep_stale_sessions(root, min_age);
     if removed > 0 {
-        tracing::info!("已清理遗留会话目录: {removed} 个");
+        diagnostics::diag_info!("已清理遗留会话目录: {removed} 个");
     }
     if failed > 0 {
-        tracing::warn!("遗留会话目录清理失败: {failed} 个");
+        diagnostics::diag_warn!("遗留会话目录清理失败: {failed} 个");
     }
 }
 
@@ -171,7 +171,7 @@ fn serve_loop(inner: Arc<RuntimeInner>, temp_root: PathBuf) {
             Ok(None) => continue, // 超时
             Err(e) => {
                 if !inner.stop.load(Ordering::Acquire) {
-                    tracing::warn!("HTTP recv 错误: {e}");
+                    diagnostics::diag_warn!("HTTP recv 错误: {e}");
                 }
                 continue;
             }
@@ -185,11 +185,8 @@ fn handle_request(inner: &RuntimeInner, request: tiny_http::Request) {
     let url = request.url().to_owned();
 
     fn respond_error(request: tiny_http::Request, status: u16, body: &'static str) {
-        let mut resp = Response::from_string(body).with_status_code(status);
-        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..]) {
-            resp = resp.with_header(h);
-        }
-        let _ = request.respond(resp);
+        let response = Response::from_string(body).with_status_code(status);
+        let _ = request.respond(with_standard_headers(response, "text/plain; charset=utf-8"));
     }
 
     if method != "GET" {
@@ -227,11 +224,20 @@ fn handle_request(inner: &RuntimeInner, request: tiny_http::Request) {
     } else {
         SEGMENT_MIME
     };
-    let mut resp = Response::from_data(bytes);
-    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
-        resp = resp.with_header(h);
+    let response = Response::from_data(bytes);
+    let _ = request.respond(with_standard_headers(response, ct));
+}
+
+fn with_standard_headers<R: std::io::Read>(
+    mut response: Response<R>,
+    content_type: &str,
+) -> Response<R> {
+    for (name, value) in [("Server", "zapit"), ("Content-Type", content_type)] {
+        if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+            response = response.with_header(header);
+        }
     }
-    let _ = request.respond(resp);
+    response
 }
 
 fn safe_session_file(dir: &Path, filename: &str) -> Option<PathBuf> {

@@ -10,6 +10,15 @@ use crate::{HlsRuntime, default_session_root, first_complete_segment_in};
 
 /// 简易 HTTP GET 客户端（仅测试用）：返回 (status, content_type, body)。
 fn http_get(url: &str) -> (u16, String, Vec<u8>) {
+    let (status, content_type, _, body) = http_get_with_server(url);
+    (status, content_type, body)
+}
+
+fn http_get_with_server(url: &str) -> (u16, String, String, Vec<u8>) {
+    http_request_with_server("GET", url)
+}
+
+fn http_request_with_server(method: &str, url: &str) -> (u16, String, String, Vec<u8>) {
     let rest = url.strip_prefix("http://").expect("测试 URL 前缀");
     let (hostport, path) = rest.split_once('/').expect("URL 含路径");
     let mut stream = TcpStream::connect(hostport).expect("连接本机 HTTP");
@@ -18,7 +27,7 @@ fn http_get(url: &str) -> (u16, String, Vec<u8>) {
         .expect("设置读超时");
     write!(
         stream,
-        "GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
+        "{method} /{path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
     )
     .expect("写请求");
     let mut buf = Vec::new();
@@ -26,7 +35,7 @@ fn http_get(url: &str) -> (u16, String, Vec<u8>) {
     parse_response(&buf)
 }
 
-fn parse_response(raw: &[u8]) -> (u16, String, Vec<u8>) {
+fn parse_response(raw: &[u8]) -> (u16, String, String, Vec<u8>) {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -38,12 +47,19 @@ fn parse_response(raw: &[u8]) -> (u16, String, Vec<u8>) {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .expect("状态行");
-    let ct = head
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
-        .map(|l| l.split_once(':').unwrap().1.trim().to_string())
-        .unwrap_or_default();
-    (status, ct, raw[header_end + 4..].to_vec())
+    let header = |name: &str| {
+        head.lines()
+            .find(|line| line.to_ascii_lowercase().starts_with(name))
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, value)| value.trim().to_string())
+            .unwrap_or_default()
+    };
+    (
+        status,
+        header("content-type:"),
+        header("server:"),
+        raw[header_end + 4..].to_vec(),
+    )
 }
 
 #[test]
@@ -51,6 +67,25 @@ fn binds_ephemeral_port_on_loopback() {
     let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
     assert!(rt.addr().ip().is_loopback());
     assert_ne!(rt.addr().port(), 0);
+}
+
+#[test]
+fn responses_do_not_expose_http_implementation() {
+    let rt = HlsRuntime::new(default_session_root()).expect("启动运行时");
+    let session = rt.open_session(&default_session_root()).expect("会话");
+    std::fs::write(&session.playlist_path, "#EXTM3U\n").expect("写播放列表");
+    let not_found_url = format!("http://{}/index.m3u8", rt.addr());
+    let responses = [
+        (200, http_get_with_server(&session.playlist_url)),
+        (404, http_get_with_server(&not_found_url)),
+        (405, http_request_with_server("POST", &session.playlist_url)),
+    ];
+    for (expected_status, (status, _, server, _)) in responses {
+        assert_eq!(status, expected_status);
+        assert_eq!(server, "zapit");
+        assert!(!server.contains("tiny-http"));
+        assert!(!server.contains("Rust"));
+    }
 }
 
 #[test]

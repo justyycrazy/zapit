@@ -37,11 +37,21 @@ pub(crate) fn stop_requested(stop: &Arc<AtomicBool>) -> bool {
 }
 
 /// HLS 输出目标（由 hls-runtime 会话提供，路径属会话目录）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HlsTarget {
     pub playlist_path: PathBuf,
     pub segment_pattern: PathBuf,
     pub spec: crate::descriptor::HlsOutputSpec,
+}
+
+impl std::fmt::Debug for HlsTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HlsTarget")
+            .field("playlist_path", &"<redacted>")
+            .field("segment_pattern", &"<redacted>")
+            .field("spec", &self.spec)
+            .finish()
+    }
 }
 
 /// 生产事件：应用层状态机的驱动源。
@@ -136,7 +146,7 @@ pub fn start_production(
                 }
                 Ok(Err(e)) => {
                     let e = e.redacted();
-                    tracing::error!("生产流程失败: {e}");
+                    diagnostics::diag_error!("生产流程失败: {e}");
                     let _ = evt_tx.send(ProductionEvent::Failed(e));
                 }
                 Err(panic) => {
@@ -145,9 +155,8 @@ pub fn start_production(
                         .map(|s| s.to_string())
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "未知 panic".into());
-                    let error =
-                        ProductionError::PipelineRuntime(format!("内部异常: {msg}")).redacted();
-                    tracing::error!("生产流程异常终止: {error}");
+                    diagnostics::diag_error!("生产流程异常终止: {msg}");
+                    let error = ProductionError::PipelineRuntime("内部错误".into());
                     let _ = evt_tx.send(ProductionEvent::Failed(error));
                 }
             }
@@ -236,9 +245,7 @@ fn run_rtp_production(
                 } else if let Some(dl) = playing_deadline
                     && std::time::Instant::now() > dl
                 {
-                    return Err(ProductionError::PipelineRuntime(
-                        "pad 链接后等待 PLAYING 超时 (15s)".into(),
-                    ));
+                    return Err(ProductionError::PipelineRuntime("媒体流启动超时".into()));
                 }
             }
             pipe.poll_bus()?;
@@ -267,7 +274,7 @@ fn run_rtsp_production(
     stop: &Arc<AtomicBool>,
 ) -> Result<(), ProductionError> {
     let _ = evt_tx.send(ProductionEvent::Connecting);
-    tracing::info!("RTSP 连接: {}", rtsp_cfg.display());
+    diagnostics::diag_info!("RTSP 连接: {}", rtsp_cfg.display());
 
     // 形态判定推迟到动态 pad 链接完成（TS 或 ES 由 SDP/负载决定）；
     // 描述符由实际形态派生，plan_for 做最终规格校验。
@@ -329,9 +336,7 @@ fn run_rtsp_production(
                 } else if let Some(dl) = playing_deadline
                     && std::time::Instant::now() > dl
                 {
-                    return Err(ProductionError::PipelineRuntime(
-                        "pad 链接后等待 PLAYING 超时 (15s)".into(),
-                    ));
+                    return Err(ProductionError::PipelineRuntime("媒体流启动超时".into()));
                 }
             }
             if running_sent && pipe.media_idle() > media_timeout {
@@ -354,6 +359,19 @@ fn run_rtsp_production(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hls_target_debug_redacts_paths() {
+        let target = HlsTarget {
+            playlist_path: PathBuf::from(r"C:\Users\private\session\index.m3u8"),
+            segment_pattern: PathBuf::from(r"C:\Users\private\session\seg%05d.ts"),
+            spec: crate::descriptor::HlsOutputSpec::default(),
+        };
+        let debug = format!("{target:?}");
+        assert!(!debug.contains("private"));
+        assert!(!debug.contains("index.m3u8"));
+        assert!(debug.contains("<redacted>"));
+    }
 
     #[test]
     fn join_with_timeout_does_not_wait_for_stuck_thread() {

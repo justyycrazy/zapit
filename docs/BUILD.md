@@ -116,22 +116,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows.ps1
 | `ZAPIT_RTSP=rtsp://…` | 启动即自动接入 RTSP 源（手动播放表单同步为 RTSP） |
 | `ZAPIT_RTSP_TRANSPORT=tcp\|udp` | 强制 RTSP 传输（缺省 auto） |
 | `ZAPIT_RTSP_USER` / `ZAPIT_RTSP_PASS` | RTSP 认证凭据（仅内存，不落盘不落日志） |
-| `ZAPIT_AUTOPLAY=http://…` | 开发模式：直接播放已知 HLS URL |
+| `ZAPIT_AUTOPLAY=http://…` | 直接播放已知 HLS URL，仅 debug 构建或诊断模式可用 |
 | `ZAPIT_FORCE_SW=1` | 强制 libmpv 软件解码（验证回退路径） |
+| `ZAPIT_DIAGNOSTICS=1` | 显式开启详细技术诊断；敏感信息仍统一脱敏 |
+| `ZAPIT_GST_DEBUG=级别列表` | 诊断模式下设置 GStreamer 详细级别，经脱敏回调输出 |
 
 ### 日志
 
 - tracing 同时写 **stdout** 与 `%LOCALAPPDATA%\Zapit\logs\zapit.log.<日期>`
-  （每日滚动、非阻塞写入），由 `RUST_LOG` 过滤，缺省 `info,zapit=debug`；
-  release 无控制台时也会保留 tracing 文件。libmpv 内部日志仍写 stdout，
-  `terminal=true`，msg-level 见 `hls-player/src/lib.rs`，需要时用重定向采集；
-- debug 构档可见的 `[vo/libmpv] mpv_render_context_render() not being called
-  or stuck.` 是 mpv VO 的 200 ms 看门狗（verbose 级）：嵌入方超过 200 ms 没调用
-  `mpv_render_context_render()` 取帧，就丢弃该帧并打印，不是错误。起播瞬间
-  1–2 条（首帧渲染器初始化）、窗口最小化期间约每秒 4–5 条（eframe 对最小化
-  窗口只跑 `logic()`、不执行绘制回调）均属预期，音频与播放不受影响；
-- panic 兜底：`%LOCALAPPDATA%\Zapit\logs\zapit-panic.log`（追加写，含
-  backtrace；该目录建不出来时回落到 exe 旁同名文件）。
+  （每日滚动、非阻塞写入）。默认只保留应用级安全事件，不显示模块 target，也
+  不继承 `RUST_LOG`；release 无控制台时同样保留文件；
+- `ZAPIT_DIAGNOSTICS=1` 才开启模块、媒体管线等详细技术日志，并允许经 `RUST_LOG`
+  调整级别；最终 stdout/文件 Writer 还会整行脱敏，第三方 tracing 事件也不能
+  绕过。两种模式都在启动时把 `GST_DEBUG` 设为 `0`，避免初始化早期直写；
+  诊断模式可用 `ZAPIT_GST_DEBUG` 在脱敏回调安装后设置原生详细级别；
+- libmpv 使用 `terminal=false`，不直写 stdout/stderr。默认不订阅技术日志；诊断
+  模式经 `mpv_request_log_messages` 接收事件，再由共享脱敏器写入 tracing。
+  `[vo/libmpv] mpv_render_context_render() not being called or stuck.` 是 mpv VO
+  的 200 ms 看门狗：嵌入方超过 200 ms 没调用 `mpv_render_context_render()` 取帧，
+  就丢弃该帧并打印，不是错误。起播瞬间及窗口最小化期间的少量同类消息属预期；
+- panic 兜底写入 `%LOCALAPPDATA%\Zapit\logs\zapit-panic.log`（追加写，该目录建
+  不出来时回落到 exe 旁）。默认只记通用崩溃说明；诊断模式才包含脱敏后的 panic
+  信息与 backtrace。任何模式都不输出完整凭据、token、HTTP/HLS URL 或私人路径。
 
 ## 测试
 

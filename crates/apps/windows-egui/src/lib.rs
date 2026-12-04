@@ -6,3 +6,4 @@
 
 pub mod catalog;
 pub mod playback;
+pub mod user_error;

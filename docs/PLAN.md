@@ -91,7 +91,7 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 | 10 | OpenGL Render API→FBO→egui | ✅ 已验证 | 阶段1 垂直验证 + 全部 e2e 截图 |
 | 11 | 硬解失败软解回退+日志 | ✅ 已验证 | hwdec-current 观察 + SoftwareDecodeFallback 事件 |
 | 12 | 停止/重连/切换不叠加资源 | ✅ 已验证 | lifecycle 5/5 + pipeline 弱引用销毁回归；RTSP 目录逐轮清理 |
-| 13 | 不泄露完整敏感 URL | ✅ 已验证 | sanitize/redact 全链 + 提交敏感串检查 |
+| 13 | 不泄露完整敏感 URL | ✅ 已验证 | 共享 diagnostics + 用户错误映射 + mpv/GStreamer 受控日志 + staging 敏感标记检查 |
 | 14 | 无 WebView/FFmpeg 进程/每客户端转码 | ✅ 已验证 | 架构约束 |
 | 15 | 不用 CPU RGBA 主路线 | ✅ 已验证 | 仅 FBO 合成路线 |
 | 16 | 测试如实区分三类状态 | ✅ 已验证 | 门控测试标 `#[ignore]`（默认不运行、不虚报）；本文即对照 |
@@ -101,16 +101,18 @@ avdec_mp2float→avenc_aac 转码；**TS 与 ES 中的 AAC 按同一机制条件
 
 | 套件 | 数量 | 说明 |
 |------|------|------|
-| media-core 单元 | 52 + 1 门控 | 默认 52 通过；另有 pipeline 弱引用销毁门控。覆盖配置/脱敏/错误分类/RTP 断流与端口/线程有界退出等 |
+| diagnostics 单元 | 7 | URL/凭据/token/路径脱敏、非 ASCII 与字段顺序、跨 Write 边界及幂等性 |
+| hls-player 单元 | 2 | 播放命令与错误 Debug 的 URL 脱敏 |
+| media-core 单元 | 55 + 1 门控 | 默认 55 通过；另有 pipeline 弱引用销毁门控。覆盖配置/脱敏/错误分类/RTP 断流与端口/线程有界退出等 |
 | media-core `tests/rtsp.rs` | 18 | 真实 gst-rtsp-server 全链、精确负路径、AU/规格归一，以及 **Running 后媒体停止但控制连接保持 → RtspTimeout**；标 `#[ignore]`，经 `scripts/run_gated_tests.sh` 逐用例运行（Linux 上为 17 个：分片删除降级用例依赖 Windows 文件共享语义） |
 | media-core `tests/production.rs` | 1 | RTP 全链；标 `#[ignore]`，同一脚本运行 |
-| 门控回归记录 | Windows 20/20；Linux 19/19 | 2026-12-03 本轮逐进程全量通过（Windows 18 RTSP + production + pipeline 销毁；Linux 17 RTSP + 同两项）。Linux 默认测试 hls-runtime 12、media-core 52 通过；分片删除告警不含路径 |
-| hls-runtime 单元 | 11 | 会话/令牌/就绪检测 + 归属锁（持锁期间有主、句柄关闭后无主、无锁文件与残留锁文件均为无主）+ **遗留会话目录清理回归**（无主目录删除、持锁目录不动、宽限期内不动） |
-| windows-egui 单元 | 21 | 频道表 12 + 协调器 4（lib 16）；窗口尺寸 5（bin） |
+| 门控回归记录 | Windows 20/20；Linux 19/19 | Windows 2026-12-04 逐进程全量通过（18 RTSP + production + pipeline 销毁）；Linux 2026-12-03 同口径通过（17 RTSP + 同两项）。Linux 默认测试 hls-runtime 12、media-core 52 通过；分片删除告警不含路径 |
+| hls-runtime 单元 | 12 | 会话/令牌/就绪检测、归属锁、遗留目录清理及 200/404/405 响应头指纹检查 |
+| windows-egui 单元 | 26 | 频道表 12 + 协调器 4 + 用户错误 2（lib 18）；窗口尺寸 5 + 调试入口 1 + panic 输出 2（bin 8） |
 | windows-egui `tests/lifecycle.rs` | 5 | 连续启停/换台/真实断流恢复/永久离线 3 次耗尽/连续闪断耗尽；断言新 Running 代数与会话目录清理，默认必跑 |
 | release 生命周期 | 5/5 | 本轮 remap 变体复验通过，165.48s |
 | release 路径与许可守卫 | 50 PE + 文本 / 11 文件 | remap 后 `C:\Users\` 命中 0；licenses 含运行时原文及 cargo-about 全依赖 JSON；失败回滚保持旧包哈希不变；registry 归一、SkipBuild 过期拒绝、奇数偏移 UTF-16 与层级 config 守卫、24h 临时目录清理及 debug 变体均通过 |
-| staging 端到端 | 120s | 本轮正式 staging 模拟 RTP：21 样本，优雅退出、0 残留/转储/错误、最大分片年龄 1s，资源门禁通过 |
+| staging 端到端 | 120s | 2026-12-04 诊断模式模拟 RTP：21 样本，优雅退出、0 残留/转储/错误、最大分片年龄 1s，线程 +0%、内存 +17%；完整 URL/会话 UUID/用户路径 0 命中 |
 | 隔离 staging 冒烟 | 90s + 缺 DLL 负路径 | 不显式指定 exe，summary 确认默认路径为 `target/dist/windows-release/zapit.exe`；移走直接导入的 `gstapp-1.0-0.dll` 后按预期失败，随后恢复 |
 | 受控采样 | 126 段 | 真实 ES 源 5 分钟基线（分片结构与段首对齐统计的证据来源） |
 

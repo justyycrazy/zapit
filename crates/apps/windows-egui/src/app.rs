@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_egui::catalog::{ChannelCatalog, ChannelIndex};
 use windows_egui::playback::{Coordinator, Phase, SourceSpec};
+use windows_egui::user_error::UserError;
 
 use crate::sonar;
 use crate::theme;
@@ -83,7 +84,7 @@ impl WindowSizeGuard {
         }
         self.last_inner = Some(inner);
         if window_is_undersized(inner) {
-            tracing::info!("窗口尺寸小于布局下限，调整为下限");
+            diagnostics::diag_info!("窗口尺寸小于布局下限，调整为下限");
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(MIN_WINDOW_SIZE.into()));
         }
     }
@@ -135,6 +136,14 @@ enum SourceKind {
     Rtp,
     Rtsp,
     DevHls,
+}
+
+fn dev_hls_enabled(debug_build: bool, diagnostics_enabled: bool) -> bool {
+    debug_build || diagnostics_enabled
+}
+
+fn dev_hls_available() -> bool {
+    dev_hls_enabled(cfg!(debug_assertions), diagnostics::enabled())
 }
 
 fn manual_field_label(ui: &mut egui::Ui, text: &str) {
@@ -223,7 +232,8 @@ impl ZapitApp {
             .filter(|u| u.starts_with("rtsp://"));
         let auto_hls = std::env::var("ZAPIT_AUTOPLAY")
             .ok()
-            .filter(|u| u.starts_with("http://"));
+            .filter(|u| u.starts_with("http://"))
+            .filter(|_| dev_hls_available());
         let rtsp_transport = match std::env::var("ZAPIT_RTSP_TRANSPORT").as_deref() {
             Ok("tcp") | Ok("Tcp") | Ok("TCP") => TransportMode::Tcp,
             Ok("udp") | Ok("Udp") | Ok("UDP") => TransportMode::Udp,
@@ -231,16 +241,16 @@ impl ZapitApp {
         };
         let force_sw_dec = std::env::var("ZAPIT_FORCE_SW").as_deref() == Ok("1");
         if auto_rtp.is_some() {
-            tracing::info!("调试模式: 自动启动 RTP 业务链 (URL 见环境变量, 不入日志)");
+            diagnostics::diag_info!("调试模式: 自动启动 RTP 业务链 (URL 见环境变量, 不入日志)");
         }
         if auto_rtsp.is_some() {
-            tracing::info!("调试模式: 自动启动 RTSP 业务链 (URL 见环境变量, 不入日志)");
+            diagnostics::diag_info!("调试模式: 自动启动 RTSP 业务链 (URL 见环境变量, 不入日志)");
         }
         if auto_hls.is_some() {
-            tracing::info!("调试模式: 自动播放 HLS (URL 见环境变量, 不入日志)");
+            diagnostics::diag_info!("调试模式: 自动播放 HLS (URL 见环境变量, 不入日志)");
         }
         if force_sw_dec {
-            tracing::info!("调试模式: 强制软件解码");
+            diagnostics::diag_info!("调试模式: 强制软件解码");
         }
 
         let pending_autostart = if let Some(url) = &auto_rtp {
@@ -298,16 +308,16 @@ impl ZapitApp {
         }
     }
 
-    fn ensure_player(&mut self, ctx: &egui::Context) -> Result<(), String> {
+    fn ensure_player(&mut self, ctx: &egui::Context) -> Result<(), UserError> {
         if self.player.is_some() {
             return Ok(());
         }
         let ui_ctx = ctx.clone();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ui_ctx.request_repaint());
-        let mut player = MpvPlayer::new(waker.clone()).map_err(|e| e.to_string())?;
+        let mut player = MpvPlayer::new(waker.clone()).map_err(UserError::from)?;
         player
             .submit(PlayerCommand::HwDec(!self.force_sw_dec))
-            .map_err(|e| e.to_string())?;
+            .map_err(UserError::from)?;
         self.player = Some(player);
         if let Some(p) = self.player.as_mut() {
             self.player_cell = Some(UiThreadCell(p as *mut MpvPlayer));
@@ -324,16 +334,16 @@ impl ZapitApp {
             .expect("渲染退避锁")
             .mark_success();
         if let Err(e) = self.ensure_player(ctx) {
-            self.coordinator.error = Some(format!("播放器初始化失败: {e}"));
+            self.coordinator.error = Some(e);
             return false;
         }
         if let Some(p) = &mut self.player
             && let Err(e) = p.submit(PlayerCommand::HwDec(!self.force_sw_dec))
         {
-            tracing::warn!("同步解码开关失败: {e}");
+            diagnostics::diag_warn!("同步解码开关失败: {e}");
         }
         if let Err(e) = self.coordinator.request_play(spec, &mut self.player) {
-            self.coordinator.error = Some(format!("启动失败: {e}"));
+            self.coordinator.error = Some(e);
             return false;
         }
         true
@@ -361,7 +371,7 @@ impl ZapitApp {
         if let Some(p) = &mut self.player
             && let Err(e) = p.submit(PlayerCommand::HwDec(!self.force_sw_dec))
         {
-            tracing::warn!("切换解码模式失败: {e}");
+            diagnostics::diag_warn!("切换解码模式失败: {e}");
         }
     }
 
@@ -678,7 +688,7 @@ impl ZapitApp {
                             let status_detail = self
                                 .coordinator
                                 .error
-                                .clone()
+                                .map(|error| error.to_string())
                                 .unwrap_or_else(|| self.coordinator.status.clone());
                             let phase_response = ui.allocate_ui_with_layout(
                                 egui::vec2(phase_width, 28.0),
@@ -760,7 +770,7 @@ impl ZapitApp {
                         Err(error) => {
                             let first = render_backoff.lock().expect("渲染退避锁").mark_failure();
                             if first {
-                                tracing::error!("mpv 渲染上下文创建失败: {error}");
+                                diagnostics::diag_error!("mpv 渲染上下文创建失败: {error}");
                             }
                             return;
                         }
@@ -784,7 +794,7 @@ impl ZapitApp {
                         Err(error) => {
                             let first = render_backoff.lock().expect("渲染退避锁").mark_failure();
                             if first {
-                                tracing::error!("视频渲染失败: {error}");
+                                diagnostics::diag_error!("视频渲染失败: {error}");
                             }
                         }
                     }
@@ -932,11 +942,13 @@ impl ZapitApp {
                                     SourceKind::Rtsp,
                                     "RTSP",
                                 );
-                                ui.selectable_value(
-                                    &mut self.source_kind,
-                                    SourceKind::DevHls,
-                                    "HLS（调试）",
-                                );
+                                if dev_hls_available() {
+                                    ui.selectable_value(
+                                        &mut self.source_kind,
+                                        SourceKind::DevHls,
+                                        "HLS（调试）",
+                                    );
+                                }
                             });
                         ui.add_space(8.0);
                         egui::Grid::new("manual_fields")
@@ -997,7 +1009,7 @@ impl ZapitApp {
                                     ui.label("");
                                     ui.label(
                                         egui::RichText::new(
-                                            "RTSP URL 与凭据会明文保存在本机频道配置中，不会上传。",
+                                            "RTSP URL 与凭据会明文保存在本机频道配置中，不会上传。请优先使用独立用户名和密码字段，避免把凭据写入地址。",
                                         )
                                         .small()
                                         .color(theme::MUTED),
@@ -1144,7 +1156,7 @@ impl eframe::App for ZapitApp {
                 if let Some(p) = &self.player {
                     let info = p.media_info();
                     self.media_overlay = info.clone();
-                    tracing::info!(
+                    diagnostics::diag_info!(
                         "媒体诊断: codec={:?}, 分辨率={:?}x{:?}, fps={:?}, 码率={:?}, hwdec={:?}",
                         info.video_codec,
                         info.video_width,
@@ -1265,6 +1277,14 @@ mod tests {
 
     use super::*;
     use eframe::Storage as _;
+
+    #[test]
+    fn dev_hls_requires_a_debug_build_or_explicit_diagnostics() {
+        assert!(!dev_hls_enabled(false, false));
+        assert!(dev_hls_enabled(true, false));
+        assert!(dev_hls_enabled(false, true));
+        assert!(dev_hls_enabled(true, true));
+    }
 
     #[derive(Default)]
     struct MemoryStorage {

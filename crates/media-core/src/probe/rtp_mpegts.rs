@@ -162,7 +162,7 @@ impl PayloadProber for RtpMpegTsProber {
         self.valid_packets += 1;
         if self.expect_pt_33 && header.payload_type != 33 && !self.warned_pt_mismatch {
             self.warned_pt_mismatch = true;
-            tracing::warn!(
+            diagnostics::diag_warn!(
                 "RtpMpegTs 模式下 PT={} ≠ 33（继续按结构验证，不提前拒绝）",
                 header.payload_type
             );

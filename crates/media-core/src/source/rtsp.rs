@@ -22,12 +22,23 @@ pub(crate) fn classify_rtsp_error_details(
     let raw = msg.to_string();
     let m = raw.to_lowercase();
     let redacted = || redact_rtsp_urls(&raw);
+    // 原始错误文本（已脱敏）只进日志；返回给上层的载荷为用户可读摘要
+    diagnostics::diag_error!(
+        "RTSP 错误分类: {} (domain={domain:?}, code={code:?})",
+        redacted()
+    );
 
     if domain.is_some_and(|domain| domain.contains("rtsp")) {
         match code {
-            Some(401 | 403) => return ProductionError::AuthFailed(redacted()),
-            Some(461) => return ProductionError::TransportNegotiationFailed(redacted()),
-            Some(404 | 454 | 455 | 503) => return ProductionError::RtspSession(redacted()),
+            Some(401 | 403) => return ProductionError::AuthFailed("请检查用户名和密码".into()),
+            Some(461) => {
+                return ProductionError::TransportNegotiationFailed(
+                    "请尝试更换传输方式（TCP/UDP）".into(),
+                );
+            }
+            Some(404 | 454 | 455 | 503) => {
+                return ProductionError::RtspSession("流地址或路径可能无效".into());
+            }
             _ => {}
         }
     }
@@ -38,13 +49,13 @@ pub(crate) fn classify_rtsp_error_details(
         || m.contains("403")
         || m.contains("forbidden")
     {
-        return ProductionError::AuthFailed(redacted());
+        return ProductionError::AuthFailed("请检查用户名和密码".into());
     }
     if m.contains("461")
         || m.contains("unsupported transport")
         || (m.contains("no supported stream was found") && m.contains("transport protocols"))
     {
-        return ProductionError::TransportNegotiationFailed(redacted());
+        return ProductionError::TransportNegotiationFailed("请尝试更换传输方式（TCP/UDP）".into());
     }
     if m.contains("could not connect")
         || m.contains("failed to connect")
@@ -56,7 +67,7 @@ pub(crate) fn classify_rtsp_error_details(
         || m.contains("resolve")
         || m.contains("cannot assign requested address")
     {
-        return ProductionError::RtspConnect(redacted());
+        return ProductionError::RtspConnect("请检查地址与网络".into());
     }
     if m.contains("sdp")
         && (m.contains("no ")
@@ -66,17 +77,17 @@ pub(crate) fn classify_rtsp_error_details(
             || m.contains("unsupported")
             || m.contains("could not"))
     {
-        return ProductionError::SdpUnsupported(redacted());
+        return ProductionError::SdpUnsupported("流格式不受支持".into());
     }
     if m.contains("timeout") || m.contains("timed out") {
         if streams_established {
-            return ProductionError::RtspTimeout(redacted());
+            return ProductionError::RtspTimeout("服务器长时间无响应".into());
         }
         if m.contains("describe") || m.contains("setup") {
-            return ProductionError::RtspSession(redacted());
+            return ProductionError::RtspSession("流地址或路径可能无效".into());
         }
         if m.contains("connect") {
-            return ProductionError::RtspConnect(redacted());
+            return ProductionError::RtspConnect("请检查地址与网络".into());
         }
         return ProductionError::PlayNoMedia(media_timeout.as_secs().max(1));
     }
@@ -90,9 +101,9 @@ pub(crate) fn classify_rtsp_error_details(
         || m.contains("play")
         || m.contains("rtsp session")
     {
-        return ProductionError::RtspSession(redacted());
+        return ProductionError::RtspSession("流地址或路径可能无效".into());
     }
-    ProductionError::RtspSession(redacted())
+    ProductionError::RtspSession("流地址或路径可能无效".into())
 }
 
 #[cfg(test)]

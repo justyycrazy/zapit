@@ -1,104 +1,6 @@
-//! URL 脱敏工具。
-//!
-//! RTSP URL 可能含账号、签名或临时授权参数：
-//! - 内存中保留原始 URL（服务器要求的形态）；
-//! - 任何展示/日志/错误文本仅允许出现脱敏摘要。
+//! URL 与诊断文本脱敏由共享 diagnostics crate 提供；本模块保留 RTSP 请求拆分。
 
-/// 脱敏单个 rtsp:// URL：去除 userinfo 与查询参数，保留 host:port/path。
-///
-/// 例：`rtsp://admin:secret@1.2.3.4:554/cam?token=x` → `rtsp://1.2.3.4:554/cam`
-pub fn sanitize_rtsp_url(url: &str) -> String {
-    let Some(rest) = url.strip_prefix("rtsp://") else {
-        return "<非RTSP URL>".to_string();
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let suffix = &rest[authority_end..];
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if host.is_empty() {
-        return "<RTSP 地址无效>".to_string();
-    }
-    let path = suffix
-        .strip_prefix('/')
-        .map(|path| path.split(['?', '#']).next().unwrap_or(""));
-    match path {
-        Some(p) if !p.is_empty() => format!("rtsp://{host}/{p}"),
-        _ => format!("rtsp://{host}"),
-    }
-}
-
-/// 把任意文本中出现的所有 rtsp:// URL 替换为脱敏摘要
-/// （用于错误消息、GStreamer 调试文本等可能的 location 泄漏面）。
-pub fn redact_rtsp_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("rtsp://") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        // URL 边界：空白、引号、括号、逗号（覆盖常见错误文本上下文）
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
-            .unwrap_or(after.len());
-        out.push_str(&sanitize_rtsp_url(&after[..end]));
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// 脱敏诊断文本中的 RTSP URL、文件 URL 与常见本机绝对路径。
-pub fn redact_diagnostic_text(text: &str) -> String {
-    let text = redact_rtsp_urls(text);
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < text.len() {
-        let rest = &text[index..];
-        let bytes = rest.as_bytes();
-        let at_path_boundary = text[..index]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '/' | '\\'));
-        let windows_drive = at_path_boundary
-            && bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/');
-        let windows_unc = at_path_boundary && rest.starts_with(r"\\");
-        let unix_absolute = at_path_boundary
-            && [
-                "/home/", "/root/", "/tmp/", "/var/", "/srv/", "/mnt/", "/media/", "/data/",
-                "/opt/", "/usr/",
-            ]
-            .iter()
-            .any(|prefix| rest.starts_with(prefix));
-        let file_url = at_path_boundary && rest.starts_with("file://");
-        if windows_drive || windows_unc || unix_absolute || file_url {
-            let quote = text[..index]
-                .chars()
-                .next_back()
-                .and_then(|c| matches!(c, '\'' | '"').then_some(c));
-            let end = if let Some(quote) = quote {
-                rest.char_indices()
-                    .find_map(|(i, c)| (c == quote).then_some(i))
-                    .unwrap_or(rest.len())
-            } else {
-                rest.char_indices()
-                    .find_map(|(i, c)| {
-                        (c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';'))
-                            .then_some(i)
-                    })
-                    .unwrap_or(rest.len())
-            };
-            out.push_str("<path>");
-            index += end;
-            continue;
-        }
-        let ch = rest.chars().next().expect("非空字符串");
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
+pub use diagnostics::{redact_diagnostic_text, redact_rtsp_urls, sanitize_rtsp_url};
 
 #[cfg(test)]
 mod tests {
@@ -212,7 +114,7 @@ mod diagnostic_tests {
 }
 
 /// rtsp:// URL 的组成部分（用于 rtspsrc SETUP URL 重写兼容）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RtspUrlParts {
     /// 绝对路径（不含 query），如 `/live/test`。
     pub abspath: String,
@@ -220,6 +122,16 @@ pub struct RtspUrlParts {
     pub dir: String,
     /// 查询串（不含 `?`）；无 query 时为空。
     pub query: String,
+}
+
+impl std::fmt::Debug for RtspUrlParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspUrlParts")
+            .field("abspath", &self.abspath)
+            .field("dir", &self.dir)
+            .field("query", &"<redacted>")
+            .finish()
+    }
 }
 
 /// 拆分 rtsp:// URL 的 path/query（仅支持标准 rtsp://host[:port]/path[?query]）。
@@ -271,6 +183,14 @@ mod url_parts_tests {
         assert_eq!(p.abspath, "/stream");
         assert_eq!(p.dir, "/");
         assert_eq!(p.query, "");
+    }
+
+    #[test]
+    fn debug_redacts_query() {
+        let parts = split_rtsp_url_parts("rtsp://cam.example/live?token=secret").unwrap();
+        let debug = format!("{parts:?}");
+        assert!(!debug.contains("token=secret"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]

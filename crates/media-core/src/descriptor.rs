@@ -98,8 +98,13 @@ pub fn plan_for(
         (VideoCodec::H264, AudioCodec::Aac, "rtp-es-rtsp") => {
             Ok(NormalizationPlan::H264CopyAacPassthrough)
         }
-        (v, a, c) => Err(crate::ProductionError::UnsupportedContainer(format!(
-            "组合不支持: video={v:?}, audio={a:?}, container={c}"
-        ))),
+        (v, a, c) => {
+            diagnostics::diag_error!(
+                "不支持的音视频容器组合: video={v:?}, audio={a:?}, container={c}"
+            );
+            Err(crate::ProductionError::UnsupportedContainer(
+                "音视频编码组合不受支持".into(),
+            ))
+        }
     }
 }

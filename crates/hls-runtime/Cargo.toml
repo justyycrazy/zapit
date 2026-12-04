@@ -9,5 +9,6 @@ description = "HLS 会话目录、本机 HTTP 服务、就绪检测与分片生�
 [dependencies]
 tiny_http.workspace = true
 uuid.workspace = true
+diagnostics = { path = "../diagnostics" }
 thiserror.workspace = true
 tracing.workspace = true

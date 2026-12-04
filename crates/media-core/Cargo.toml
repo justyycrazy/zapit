@@ -12,6 +12,7 @@ gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-rtsp = "0.25"
 crossbeam-channel.workspace = true
+diagnostics = { path = "../diagnostics" }
 thiserror.workspace = true
 tracing.workspace = true
 # UDP socket 选项（SO_REUSEADDR）：std 在 Windows 上不提供

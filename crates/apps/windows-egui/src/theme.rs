@@ -127,7 +127,7 @@ fn install_system_fonts(ctx: &egui::Context) {
                     .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
                 proportional.insert(0, name.into());
             }
-            Err(e) => tracing::warn!("读取系统字体失败 {}: {e}", path.display()),
+            Err(e) => diagnostics::diag_warn!("读取系统字体失败 {}: {e}", path.display()),
         }
     }
     ctx.set_fonts(definitions);
